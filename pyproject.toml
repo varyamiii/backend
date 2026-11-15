@@ -1,0 +1,15 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
+# RUF001, RUF002, RUF003 считают кириллицу неоднозначной, в русском тексте это ложное срабатывание.
+# B008 описывает штатный шаблон FastAPI с Depends в аргументах обработчика.
+ignore = ["RUF001", "RUF002", "RUF003", "B008"]
