@@ -7,6 +7,15 @@ from app.repositories.sellers import SellerRepository
 from app.schemas.predict import PredictRequest
 
 
+def is_violation(verified: bool, images_qty: int) -> bool:
+    """Применяет наивное правило: подтверждённый продавец не нарушает,
+    неподтверждённый нарушает только при отсутствии изображений.
+    """
+    if verified:
+        return False
+    return images_qty == 0
+
+
 class PredictionService:
     """Предсказывает наличие нарушений в объявлении.
 
@@ -29,10 +38,7 @@ class PredictionService:
         self._check_text_fields(item)
 
         verified = item.is_verified_seller or await self._sellers.is_verified(item.seller_id)
-        if verified:
-            return False
-
-        return item.images_qty == 0
+        return is_violation(verified, item.images_qty)
 
     def _check_text_fields(self, item: PredictRequest) -> None:
         """Проверяет ограничения, которые не покрывает схема запроса.

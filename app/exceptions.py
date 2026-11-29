@@ -21,6 +21,13 @@ class InvalidListingError(DomainError):
     detail = "Объявление заполнено некорректно"
 
 
+class ItemNotFoundError(DomainError):
+    """Объявление с указанным идентификатором отсутствует."""
+
+    status_code = 400
+    detail = "Объявление не найдено"
+
+
 class DataAccessError(DomainError):
     """Источник данных недоступен."""
 

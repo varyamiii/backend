@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -16,18 +18,33 @@ from app.core.error_handlers import (
     validation_error_handler,
 )
 from app.core.logging import setup_logging
+from app.db import create_pool
 from app.exceptions import DomainError
 from app.routers.predict import router as predict_router
+from app.routers.simple_predict import router as simple_predict_router
 
 setup_logging()
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Открывает пул соединений с базой при старте и закрывает при остановке."""
+    app.state.pool = await create_pool()
+    try:
+        yield
+    finally:
+        await app.state.pool.close()
+
+
 app = FastAPI(
     title="Сервис модерации объявлений",
-    version="0.1.0",
+    version="0.2.0",
     description="Предсказание наличия нарушений в объявлении по его данным.",
+    lifespan=lifespan,
 )
 
 app.include_router(predict_router)
+app.include_router(simple_predict_router)
 
 app.add_exception_handler(DomainError, domain_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)

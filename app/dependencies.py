@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+from typing import cast
+
+import asyncpg
+from fastapi import Depends, Request
+
+from app.repositories.items import ItemRepository, PostgresItemRepository
 from app.repositories.sellers import InMemorySellerRepository, SellerRepository
+from app.repositories.users import PostgresUserRepository, UserRepository
 from app.services.prediction import PredictionService
+from app.services.simple_prediction import SimplePredictionService
+
+
+def get_pool(request: Request) -> asyncpg.Pool:
+    """Возвращает пул соединений, созданный при старте приложения."""
+    return cast(asyncpg.Pool, request.app.state.pool)
 
 
 def get_seller_repository() -> SellerRepository:
     """Возвращает репозиторий продавцов.
 
-    На наивном этапе источник данных находится в памяти процесса.
+    Ручка /predict сохраняет наивный этап, источник данных в памяти процесса.
     """
     return InMemorySellerRepository()
 
@@ -17,3 +30,20 @@ def get_seller_repository() -> SellerRepository:
 def get_prediction_service() -> PredictionService:
     """Возвращает сервис предсказания, собранный на репозитории продавцов."""
     return PredictionService(get_seller_repository())
+
+
+def get_user_repository(pool: asyncpg.Pool = Depends(get_pool)) -> UserRepository:
+    """Возвращает репозиторий пользователей в PostgreSQL."""
+    return PostgresUserRepository(pool)
+
+
+def get_item_repository(pool: asyncpg.Pool = Depends(get_pool)) -> ItemRepository:
+    """Возвращает репозиторий объявлений в PostgreSQL."""
+    return PostgresItemRepository(pool)
+
+
+def get_simple_prediction_service(
+    items: ItemRepository = Depends(get_item_repository),
+) -> SimplePredictionService:
+    """Возвращает сервис предсказания по идентификатору объявления."""
+    return SimplePredictionService(items)

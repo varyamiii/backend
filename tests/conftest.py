@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
 
+import asyncpg
+import psycopg2
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.repositories.items import Item, NewItem, PostgresItemRepository
+from app.repositories.users import NewUser, PostgresUserRepository, User
+
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
 
 VALID_PAYLOAD: dict[str, Any] = {
     "seller_id": 42,
@@ -20,15 +27,19 @@ VALID_PAYLOAD: dict[str, Any] = {
     "images_qty": 3,
 }
 
+UserFactory = Callable[..., Awaitable[User]]
+ItemFactory = Callable[..., Awaitable[Item]]
+
 
 @pytest.fixture
-def client() -> TestClient:
-    """Клиент HTTP-приложения.
+def client() -> Iterator[TestClient]:
+    """Клиент HTTP-приложения с запущенным жизненным циклом.
 
     Флаг raise_server_exceptions отключён, чтобы тесты получали ответ 500
     от обработчика ошибок, а не исключение из ASGI-приложения.
     """
-    return TestClient(app, raise_server_exceptions=False)
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        yield test_client
 
 
 @pytest.fixture
@@ -42,3 +53,56 @@ def reset_dependency_overrides() -> Iterator[None]:
     """Сбрасывает подмены зависимостей после каждого теста."""
     yield
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def clean_tables() -> Iterator[None]:
+    """Очищает таблицы перед тестом, чтобы повторный прогон давал тот же результат."""
+    with psycopg2.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+        cursor.execute("TRUNCATE items, users RESTART IDENTITY CASCADE")
+    yield
+
+
+@pytest.fixture
+async def pool() -> AsyncIterator[asyncpg.Pool]:
+    """Пул соединений для проверок уровня репозиториев."""
+    test_pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=2)
+    try:
+        yield test_pool
+    finally:
+        await test_pool.close()
+
+
+@pytest.fixture
+def user_factory(pool: asyncpg.Pool) -> UserFactory:
+    """Создаёт пользователей через репозиторий с подстановкой полей по умолчанию."""
+    repository = PostgresUserRepository(pool)
+
+    async def create_user(**overrides: Any) -> User:
+        data: dict[str, Any] = {
+            "first_name": "Иван",
+            "last_name": "Петров",
+            "is_verified": False,
+            "violations_qty": 0,
+        } | overrides
+        return await repository.create(NewUser(**data))
+
+    return create_user
+
+
+@pytest.fixture
+def item_factory(pool: asyncpg.Pool) -> ItemFactory:
+    """Создаёт объявления через репозиторий с подстановкой полей по умолчанию."""
+    repository = PostgresItemRepository(pool)
+
+    async def create_item(**overrides: Any) -> Item:
+        data: dict[str, Any] = {
+            "seller_id": 1,
+            "name": "Велосипед Merida",
+            "description": "Горный велосипед",
+            "category": 7,
+            "images_qty": 3,
+        } | overrides
+        return await repository.create(NewItem(**data))
+
+    return create_item
