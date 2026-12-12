@@ -70,6 +70,9 @@ class BrokenItemRepository:
     async def get_for_prediction(self, item_id: int) -> ItemForPrediction | None:
         raise DataAccessError()
 
+    async def close(self, item_id: int) -> list[int] | None:
+        raise DataAccessError()
+
 
 async def test_database_failure_returns_500(client: TestClient) -> None:
     """Сбой базы даёт 500 с общим текстом."""
@@ -88,3 +91,7 @@ def test_openapi_declares_boolean_response(client: TestClient) -> None:
     response_schema = schema["paths"]["/simple_predict"]["get"]["responses"]["200"]
     content = response_schema["content"]["application/json"]["schema"]
     assert content["type"] == "boolean"
+
+
+# Тесты работают с PostgreSQL и Redis.
+pytestmark = pytest.mark.integration

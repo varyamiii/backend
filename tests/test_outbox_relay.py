@@ -85,3 +85,7 @@ async def test_relay_kafka_failure_keeps_event_unpublished(
         await repository.publish_unpublished(BrokenPublisher())
 
     assert await pool.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 1
+
+
+# Тесты работают с PostgreSQL и Redis.
+pytestmark = pytest.mark.integration

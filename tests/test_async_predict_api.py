@@ -195,3 +195,7 @@ def test_moderation_result_invalid_task_id_returns_400(client: TestClient, task_
     response = client.get(f"/moderation_result/{task_id}")
 
     assert response.status_code == 400
+
+
+# Тесты работают с PostgreSQL и Redis.
+pytestmark = pytest.mark.integration

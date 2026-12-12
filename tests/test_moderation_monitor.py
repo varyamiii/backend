@@ -43,6 +43,7 @@ def prepare_queue(pending_minutes: int) -> None:
         )
 
 
+@pytest.mark.integration
 def test_collect_metrics_counts_queue() -> None:
     """Метрики показывают очередь, outbox и падения за час."""
     prepare_queue(pending_minutes=1)
@@ -57,6 +58,7 @@ def test_collect_metrics_counts_queue() -> None:
     assert metrics["alert"] is False
 
 
+@pytest.mark.integration
 def test_collect_metrics_alerts_on_stale_task() -> None:
     """Задача старше 10 минут поднимает флаг тревоги."""
     prepare_queue(pending_minutes=11)

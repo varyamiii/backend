@@ -59,6 +59,14 @@ class ItemRepository(Protocol):
         """Возвращает объявление с данными продавца или None, если записи нет."""
         ...
 
+    async def close(self, item_id: int) -> list[int] | None:
+        """Закрывает объявление и удаляет его задачи модерации.
+
+        Возвращает идентификаторы удалённых задач, чтобы сбросить их кэш,
+        или None, если объявления нет.
+        """
+        ...
+
 
 class PostgresItemRepository:
     """Хранилище объявлений в PostgreSQL."""
@@ -83,6 +91,23 @@ class PostgresItemRepository:
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         return _to_item(row)
+
+    async def close(self, item_id: int) -> list[int] | None:
+        try:
+            async with self._pool.acquire() as connection, connection.transaction():
+                closed = await connection.fetchval(
+                    "UPDATE items SET is_closed = true WHERE id = $1 RETURNING id",
+                    item_id,
+                )
+                if closed is None:
+                    return None
+                rows = await connection.fetch(
+                    "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id",
+                    item_id,
+                )
+        except asyncpg.PostgresError as exc:
+            raise DataAccessError() from exc
+        return [row["id"] for row in rows]
 
     async def get_for_prediction(self, item_id: int) -> ItemForPrediction | None:
         try:

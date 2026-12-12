@@ -155,3 +155,7 @@ def test_predict_is_documented(client: TestClient) -> None:
         operation["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "boolean"
     )
     assert set(operation["responses"]) >= {"200", "400", "500"}
+
+
+# Тесты работают с PostgreSQL и Redis.
+pytestmark = pytest.mark.integration

@@ -12,6 +12,7 @@ import asyncpg
 from loguru import logger
 
 from app.exceptions import DataAccessError
+from app.repositories.predictions import PredictionCache
 
 REQUESTS_TOPIC = "moderation.requests"
 DLQ_TOPIC = "moderation.requests.dlq"
@@ -221,3 +222,53 @@ class PostgresModerationRepository:
         if rows:
             logger.info("Relay отправил {} событий", len(rows))
         return len(rows)
+
+
+class CachedModerationRepository:
+    """Репозиторий задач модерации с кэшем терминальных результатов.
+
+    Задача в статусе pending не кэшируется: её меняет воркер, и кэш отдавал бы
+    устаревший ответ. Завершённый и упавший статус уже не меняются, поэтому
+    живут в кэше до TTL или до закрытия объявления.
+    """
+
+    def __init__(self, repository: ModerationRepository, cache: PredictionCache) -> None:
+        self._repository = repository
+        self._cache = cache
+
+    async def create_task(self, item_id: int) -> int:
+        return await self._repository.create_task(item_id)
+
+    async def get(self, task_id: int) -> ModerationTask | None:
+        cached = await self._cache.get_task_result(task_id)
+        if cached is not None:
+            return ModerationTask(**cached)
+        task = await self._repository.get(task_id)
+        if task is not None and task.status != "pending":
+            await self._cache.set_task_result(
+                task_id,
+                {
+                    "id": task.id,
+                    "item_id": task.item_id,
+                    "status": task.status,
+                    "is_violation": task.is_violation,
+                    "error_message": task.error_message,
+                },
+            )
+        return task
+
+    async def is_processed(self, event_id: str) -> bool:
+        return await self._repository.is_processed(event_id)
+
+    async def save_result(self, event_id: str, task_id: int, is_violation: bool) -> bool:
+        saved = await self._repository.save_result(event_id, task_id, is_violation)
+        if saved:
+            await self._cache.delete_task_result(task_id)
+        return saved
+
+    async def mark_failed(self, task_id: int, error_message: str) -> None:
+        await self._repository.mark_failed(task_id, error_message)
+        await self._cache.delete_task_result(task_id)
+
+    async def publish_unpublished(self, publisher: EventPublisher, limit: int = 100) -> int:
+        return await self._repository.publish_unpublished(publisher, limit)

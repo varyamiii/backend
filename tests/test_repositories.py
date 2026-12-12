@@ -100,3 +100,7 @@ async def test_create_item_with_unknown_seller_raises_data_access_error(
                 images_qty=1,
             )
         )
+
+
+# Тесты работают с PostgreSQL и Redis.
+pytestmark = pytest.mark.integration

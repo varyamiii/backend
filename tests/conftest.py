@@ -11,17 +11,22 @@ from typing import Any
 import asyncpg
 import psycopg2
 import pytest
+import redis as redis_sync
 from fastapi.testclient import TestClient
+from redis.asyncio import Redis
 
 from app.main import app
 from app.repositories.items import Item, NewItem, PostgresItemRepository
 from app.repositories.users import NewUser, PostgresUserRepository, User
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 # Тесты не должны писать аудит в рабочий журнал репозитория.
 os.environ.setdefault(
     "AUDIT_LOG_PATH", str(Path(tempfile.gettempdir()) / "hw_tests_predictions.jsonl")
 )
+# Имитация задержки модели выключена, иначе тесты ждут секунды.
+os.environ["MODEL_DELAY_MAX_SECONDS"] = "0"
 
 VALID_PAYLOAD: dict[str, Any] = {
     "seller_id": 42,
@@ -70,6 +75,29 @@ def clean_tables() -> Iterator[None]:
             "RESTART IDENTITY CASCADE"
         )
     yield
+
+
+@pytest.fixture(autouse=True)
+def clean_redis() -> Iterator[None]:
+    """Удаляет ключи кэша предсказаний перед тестом.
+
+    Удаляются только ключи с префиксом приложения, чужие данные в Redis
+    остаются нетронутыми.
+    """
+    client = redis_sync.Redis.from_url(REDIS_URL, decode_responses=True)
+    for key in client.scan_iter("prediction:*"):
+        client.delete(key)
+    yield
+
+
+@pytest.fixture
+async def redis_client() -> AsyncIterator[Redis]:
+    """Асинхронный клиент Redis для интеграционных проверок хранилища."""
+    client = Redis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        yield client
+    finally:
+        await client.aclose()
 
 
 @pytest.fixture

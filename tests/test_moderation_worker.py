@@ -72,6 +72,7 @@ async def make_event(
     return repository, json.loads(row["payload"]), task_id
 
 
+@pytest.mark.integration
 async def test_duplicate_event_predicts_once(
     pool: asyncpg.Pool,
     user_factory: UserFactory,
@@ -92,6 +93,7 @@ async def test_duplicate_event_predicts_once(
     assert status == "completed"
 
 
+@pytest.mark.integration
 async def test_temporary_error_twice_then_success(
     pool: asyncpg.Pool,
     user_factory: UserFactory,
@@ -129,6 +131,7 @@ async def test_temporary_error_twice_then_success(
     assert row["is_violation"] is False
 
 
+@pytest.mark.integration
 async def test_permanent_error_goes_to_dlq_without_retries(
     pool: asyncpg.Pool,
     user_factory: UserFactory,
@@ -171,6 +174,7 @@ async def test_permanent_error_goes_to_dlq_without_retries(
     assert "удалено" in row["error_message"]
 
 
+@pytest.mark.integration
 async def test_exhausted_retries_go_to_dlq(
     pool: asyncpg.Pool,
     user_factory: UserFactory,
@@ -202,6 +206,7 @@ async def test_exhausted_retries_go_to_dlq(
     assert status == "failed"
 
 
+@pytest.mark.integration
 async def test_invalid_json_goes_to_dlq(
     pool: asyncpg.Pool,
     user_factory: UserFactory,

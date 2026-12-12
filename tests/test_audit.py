@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.audit import write_prediction_audit
 from tests.conftest import ItemFactory, UserFactory
 
 
+@pytest.mark.integration
 async def test_simple_predict_writes_audit_line(
     client: TestClient,
     user_factory: UserFactory,

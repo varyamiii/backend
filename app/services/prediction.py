@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import random
+
 from app.exceptions import InvalidListingError
 from app.repositories.sellers import SellerRepository
 from app.schemas.predict import PredictRequest
+
+DEFAULT_MODEL_DELAY_SECONDS = 6.0
+
+
+def model_delay_seconds() -> float:
+    """Возвращает верхнюю границу задержки модели из окружения."""
+    return float(os.getenv("MODEL_DELAY_MAX_SECONDS", DEFAULT_MODEL_DELAY_SECONDS))
+
+
+async def imitate_model_delay() -> None:
+    """Имитирует работу модели: случайная пауза от 100 мс до верхней границы.
+
+    Нулевая граница отключает паузу, этим пользуются тесты.
+    """
+    max_delay = model_delay_seconds()
+    if max_delay <= 0:
+        return
+    await asyncio.sleep(random.uniform(0.1, max(0.1, max_delay)))
 
 
 def is_violation(verified: bool, images_qty: int) -> bool:
@@ -36,6 +58,7 @@ class PredictionService:
         подтверждения, применение правила по количеству изображений.
         """
         self._check_text_fields(item)
+        await imitate_model_delay()
 
         verified = item.is_verified_seller or await self._sellers.is_verified(item.seller_id)
         return is_violation(verified, item.images_qty)
