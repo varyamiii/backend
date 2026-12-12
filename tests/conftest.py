@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -16,6 +18,10 @@ from app.repositories.items import Item, NewItem, PostgresItemRepository
 from app.repositories.users import NewUser, PostgresUserRepository, User
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
+# Тесты не должны писать аудит в рабочий журнал репозитория.
+os.environ.setdefault(
+    "AUDIT_LOG_PATH", str(Path(tempfile.gettempdir()) / "hw_tests_predictions.jsonl")
+)
 
 VALID_PAYLOAD: dict[str, Any] = {
     "seller_id": 42,
@@ -59,7 +65,10 @@ def reset_dependency_overrides() -> Iterator[None]:
 def clean_tables() -> Iterator[None]:
     """Очищает таблицы перед тестом, чтобы повторный прогон давал тот же результат."""
     with psycopg2.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
-        cursor.execute("TRUNCATE items, users RESTART IDENTITY CASCADE")
+        cursor.execute(
+            "TRUNCATE moderation_results, processed_events, outbox, items, users "
+            "RESTART IDENTITY CASCADE"
+        )
     yield
 
 

@@ -7,7 +7,7 @@ class DomainError(Exception):
     """Базовая ошибка предметной области.
 
     Поле status_code задаёт код HTTP-ответа: 400 для ошибок входных данных,
-    500 для сбоев сервиса.
+    404 для отсутствующих записей, 500 для сбоев сервиса.
     """
 
     status_code: int = 400
@@ -26,6 +26,13 @@ class ItemNotFoundError(DomainError):
 
     status_code = 400
     detail = "Объявление не найдено"
+
+
+class NotFoundError(DomainError):
+    """Запись с указанным идентификатором отсутствует."""
+
+    status_code = 404
+    detail = "Запись не найдена"
 
 
 class DataAccessError(DomainError):

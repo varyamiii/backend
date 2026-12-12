@@ -20,6 +20,7 @@ from app.core.error_handlers import (
 from app.core.logging import setup_logging
 from app.db import create_pool
 from app.exceptions import DomainError
+from app.routers.moderation import router as moderation_router
 from app.routers.predict import router as predict_router
 from app.routers.simple_predict import router as simple_predict_router
 
@@ -38,13 +39,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Сервис модерации объявлений",
-    version="0.2.0",
+    version="0.3.0",
     description="Предсказание наличия нарушений в объявлении по его данным.",
     lifespan=lifespan,
 )
 
 app.include_router(predict_router)
 app.include_router(simple_predict_router)
+app.include_router(moderation_router)
 
 app.add_exception_handler(DomainError, domain_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)

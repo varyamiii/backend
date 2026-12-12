@@ -8,8 +8,10 @@ import asyncpg
 from fastapi import Depends, Request
 
 from app.repositories.items import ItemRepository, PostgresItemRepository
+from app.repositories.moderation import ModerationRepository, PostgresModerationRepository
 from app.repositories.sellers import InMemorySellerRepository, SellerRepository
 from app.repositories.users import PostgresUserRepository, UserRepository
+from app.services.moderation import ModerationService
 from app.services.prediction import PredictionService
 from app.services.simple_prediction import SimplePredictionService
 
@@ -47,3 +49,18 @@ def get_simple_prediction_service(
 ) -> SimplePredictionService:
     """Возвращает сервис предсказания по идентификатору объявления."""
     return SimplePredictionService(items)
+
+
+def get_moderation_repository(
+    pool: asyncpg.Pool = Depends(get_pool),
+) -> ModerationRepository:
+    """Возвращает репозиторий задач модерации в PostgreSQL."""
+    return PostgresModerationRepository(pool)
+
+
+def get_moderation_service(
+    items: ItemRepository = Depends(get_item_repository),
+    moderation: ModerationRepository = Depends(get_moderation_repository),
+) -> ModerationService:
+    """Возвращает сервис постановки задач и чтения их состояния."""
+    return ModerationService(items, moderation)

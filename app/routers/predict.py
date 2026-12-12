@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, status
 from loguru import logger
 
+from app.core.audit import write_prediction_audit
 from app.dependencies import get_prediction_service
 from app.schemas.predict import PredictRequest
 from app.services.prediction import PredictionService
@@ -25,10 +26,12 @@ router = APIRouter(prefix="/predict", tags=["predict"])
 )
 async def predict(
     item: PredictRequest,
+    background: BackgroundTasks,
     service: PredictionService = Depends(get_prediction_service),
 ) -> bool:
     """Обрабатывает запрос предсказания и возвращает признак нарушений."""
     has_violation = await service.predict(item)
+    background.add_task(write_prediction_audit, item.item_id, has_violation, "/predict")
     logger.info(
         "predict seller_id={} item_id={} has_violation={}",
         item.seller_id,

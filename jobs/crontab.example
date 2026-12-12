@@ -1,0 +1,2 @@
+# Запуск мониторинга модерации раз в 5 минут, вывод в отдельный журнал.
+*/5 * * * * cd /home/zloy_barashek/cursor_projects/zachet/backend && /usr/bin/python3 -m jobs.moderation_monitor >> /home/zloy_barashek/cursor_projects/zachet/backend/logs/cron.log 2>&1
