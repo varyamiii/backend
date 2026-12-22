@@ -2,18 +2,39 @@
 
 from __future__ import annotations
 
-import os
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 
-from aiokafka import AIOKafkaProducer
-
-REQUESTS_TOPIC = "moderation.requests"
-DLQ_TOPIC = "moderation.requests.dlq"
-CONSUMER_GROUP = "moderation-worker"
+from app.settings import (
+    kafka_bootstrap_servers,
+    kafka_dlq_topic,
+    kafka_group_id,
+    kafka_requests_topic,
+)
 
 
 def bootstrap_servers() -> str:
-    """Возвращает адрес брокера из окружения или значение по умолчанию."""
-    return os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    """Возвращает адрес брокера из настроек."""
+    return kafka_bootstrap_servers()
+
+
+def consumer_group() -> str:
+    """Возвращает группу потребителя из настроек."""
+    return kafka_group_id()
+
+
+def requests_topic() -> str:
+    """Возвращает топик запросов из настроек."""
+    return kafka_requests_topic()
+
+
+def dlq_topic() -> str:
+    """Возвращает топик DLQ из настроек."""
+    return kafka_dlq_topic()
+
+
+REQUESTS_TOPIC = requests_topic()
+DLQ_TOPIC = dlq_topic()
+CONSUMER_GROUP = consumer_group()
 
 
 class KafkaPublisher:
@@ -41,3 +62,14 @@ class KafkaPublisher:
 def create_publisher() -> KafkaPublisher:
     """Создаёт не запущенный публикатор."""
     return KafkaPublisher(AIOKafkaProducer(bootstrap_servers=bootstrap_servers()))
+
+
+def create_consumer() -> AIOKafkaConsumer:
+    """Создаёт не запущенный потребитель с ручной фиксацией offset."""
+    return AIOKafkaConsumer(
+        requests_topic(),
+        bootstrap_servers=bootstrap_servers(),
+        group_id=consumer_group(),
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+    )

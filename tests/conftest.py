@@ -69,8 +69,14 @@ def reset_dependency_overrides() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def clean_tables() -> Iterator[None]:
-    """Очищает таблицы перед тестом, чтобы повторный прогон давал тот же результат."""
+def clean_tables(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Очищает таблицы перед интеграционным тестом.
+
+    Юнит-тесты не требуют PostgreSQL, поэтому для них очистка пропускается.
+    """
+    if request.node.get_closest_marker("integration") is None:
+        yield
+        return
     with psycopg2.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
         cursor.execute(
             "TRUNCATE moderation_results, processed_events, outbox, items, users "
@@ -80,12 +86,15 @@ def clean_tables() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def clean_redis() -> Iterator[None]:
-    """Удаляет ключи кэша предсказаний перед тестом.
+def clean_redis(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Удаляет ключи кэша предсказаний перед интеграционным тестом.
 
     Удаляются только ключи с префиксом приложения, чужие данные в Redis
-    остаются нетронутыми.
+    остаются нетронутыми. Юнит-тесты Redis не требуют.
     """
+    if request.node.get_closest_marker("integration") is None:
+        yield
+        return
     client = redis_sync.Redis.from_url(REDIS_URL, decode_responses=True)
     for key in client.scan_iter("prediction:*"):
         client.delete(key)

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-import os
+import signal
 
 import asyncpg
 from loguru import logger
@@ -19,10 +19,10 @@ from app.core.worker_metrics import (
 )
 from app.db import create_pool
 from app.repositories.moderation import EventPublisher, PostgresModerationRepository
-from jobs.kafka import create_publisher
+from app.settings import relay_metrics_port
+from jobs.kafka import KafkaPublisher, create_publisher
 
 RELAY_DELAY_SECONDS = 0.5
-DEFAULT_METRICS_PORT = 8002
 
 
 async def relay_once(
@@ -33,33 +33,96 @@ async def relay_once(
     """Публикует одну пачку неотправленных событий и обновляет метрики outbox.
 
     Метрики обновляются в finally, чтобы размер и возраст очереди были видны
-    и после неудачной публикации.
+    и после неудачной публикации. Ошибка метрик не подменяет исходную ошибку.
     """
     repository = PostgresModerationRepository(pool)
     try:
         return await repository.publish_unpublished(publisher, limit)
     finally:
-        unpublished, oldest_age = await repository.outbox_stats()
-        OUTBOX_UNPUBLISHED.set(unpublished)
-        OUTBOX_OLDEST_UNPUBLISHED_AGE_SECONDS.set(oldest_age)
+        try:
+            unpublished, oldest_age = await repository.outbox_stats()
+            OUTBOX_UNPUBLISHED.set(unpublished)
+            OUTBOX_OLDEST_UNPUBLISHED_AGE_SECONDS.set(oldest_age)
+        except Exception as exc:
+            logger.warning("Relay: не удалось обновить метрики outbox: {}", exc)
 
 
-async def run_forever(delay: float = RELAY_DELAY_SECONDS) -> None:
+async def run_forever(
+    delay: float = RELAY_DELAY_SECONDS,
+    stop_event: asyncio.Event | None = None,
+) -> None:
     """Крутит публикацию в цикле, переживая недоступность Kafka."""
-    start_http_server(int(os.getenv("RELAY_METRICS_PORT", str(DEFAULT_METRICS_PORT))))
-    pool = await create_pool()
-    publisher = create_publisher()
-    await publisher.start()
+    port = relay_metrics_port()
     try:
-        while True:
+        start_http_server(port)
+    except OSError as exc:
+        logger.warning("Порт метрик {} занят, сервер метрик не запущен: {}", port, exc)
+
+    stop = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    pool: asyncpg.Pool | None = None
+    publisher: KafkaPublisher | None = None
+    try:
+        pool = await create_pool()
+        while not stop.is_set():
+            if publisher is None:
+                try:
+                    candidate = create_publisher()
+                except Exception as exc:
+                    logger.warning(
+                        "Relay: не удалось создать публикатор, повтор через {} с: {}",
+                        delay,
+                        exc,
+                    )
+                    if stop.is_set():
+                        break
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    await candidate.start()
+                except Exception as exc:
+                    logger.warning(
+                        "Relay: не удалось запустить публикатор, повтор через {} с: {}",
+                        delay,
+                        exc,
+                    )
+                    try:
+                        await candidate.stop()
+                    except Exception as stop_exc:
+                        logger.warning("Relay: ошибка остановки публикатора: {}", stop_exc)
+                    if stop.is_set():
+                        break
+                    await asyncio.sleep(delay)
+                    continue
+                publisher = candidate
             try:
                 await relay_once(pool, publisher)
             except Exception as exc:
                 logger.warning("Relay: пачка не отправлена, повтор через {} с: {}", delay, exc)
+            if stop.is_set():
+                break
             await asyncio.sleep(delay)
     finally:
-        await publisher.stop()
-        await pool.close()
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+        if publisher is not None:
+            try:
+                await publisher.stop()
+            except Exception as exc:
+                logger.warning("Relay: ошибка остановки публикатора: {}", exc)
+        if pool is not None:
+            try:
+                await pool.close()
+            except Exception as exc:
+                logger.warning("Relay: ошибка закрытия пула: {}", exc)
 
 
 def main() -> None:

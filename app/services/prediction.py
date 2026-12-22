@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 import time
 from contextlib import asynccontextmanager
@@ -21,13 +20,14 @@ from app.core.metrics import (
 from app.exceptions import InvalidListingError, ModelError, ModelOverloadedError, ModelTimeoutError
 from app.repositories.sellers import SellerRepository
 from app.schemas.predict import PredictRequest
-
-DEFAULT_MODEL_DELAY_MIN_S = 0.1
-DEFAULT_MODEL_DELAY_MAX_S = 6.0
-DEFAULT_MODEL_FAILURE_RATE = 0.0
-DEFAULT_MODEL_TIMEOUT_S = 3.0
-DEFAULT_MODEL_MAX_CONCURRENCY = 10
-DEFAULT_MODEL_QUEUE_TIMEOUT_S = 0.5
+from app.settings import (
+    model_delay_max_seconds,
+    model_delay_min_seconds,
+    model_failure_rate,
+    model_max_concurrency,
+    model_queue_timeout_seconds,
+    model_timeout_seconds,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,24 +49,20 @@ class LimiterSettings:
 
 
 def model_settings() -> ModelSettings:
-    """Читает границы задержки, долю отказов и таймаут модели из окружения."""
+    """Читает границы задержки, долю отказов и таймаут модели из настроек."""
     return ModelSettings(
-        delay_min=float(os.getenv("MODEL_DELAY_MIN_S", DEFAULT_MODEL_DELAY_MIN_S)),
-        delay_max=float(os.getenv("MODEL_DELAY_MAX_S", DEFAULT_MODEL_DELAY_MAX_S)),
-        failure_rate=float(os.getenv("MODEL_FAILURE_RATE", DEFAULT_MODEL_FAILURE_RATE)),
-        timeout=float(os.getenv("MODEL_TIMEOUT_S", DEFAULT_MODEL_TIMEOUT_S)),
+        delay_min=model_delay_min_seconds(),
+        delay_max=model_delay_max_seconds(),
+        failure_rate=model_failure_rate(),
+        timeout=model_timeout_seconds(),
     )
 
 
 def limiter_settings() -> LimiterSettings:
-    """Читает лимит слотов и ожидание очереди к модели из окружения."""
+    """Читает лимит слотов и ожидание очереди к модели из настроек."""
     return LimiterSettings(
-        max_concurrency=max(
-            0, int(os.getenv("MODEL_MAX_CONCURRENCY", str(DEFAULT_MODEL_MAX_CONCURRENCY)))
-        ),
-        queue_timeout=float(
-            os.getenv("MODEL_QUEUE_TIMEOUT_S", str(DEFAULT_MODEL_QUEUE_TIMEOUT_S))
-        ),
+        max_concurrency=max(0, model_max_concurrency()),
+        queue_timeout=model_queue_timeout_seconds(),
     )
 
 

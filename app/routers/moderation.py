@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, status
 from loguru import logger
 
+from app.core.audit import ModerationAuditRecord, write_moderation_audit
+from app.core.tracing import current_trace_id
 from app.dependencies import get_moderation_service
 from app.schemas.moderation import (
     AsyncPredictRequest,
@@ -12,6 +14,8 @@ from app.schemas.moderation import (
     ModerationTaskCreated,
 )
 from app.services.moderation import ModerationService
+
+TERMINAL_STATUSES = frozenset({"completed", "failed"})
 
 router = APIRouter(tags=["moderation"])
 
@@ -48,11 +52,25 @@ async def async_predict(
     },
 )
 async def moderation_result(
+    background: BackgroundTasks,
     task_id: int = Path(ge=1, description="Идентификатор задачи модерации"),
     service: ModerationService = Depends(get_moderation_service),
 ) -> ModerationResultResponse:
     """Отдаёт статус, результат предсказания и текст ошибки."""
     task = await service.get_result(task_id)
+    if task.status in TERMINAL_STATUSES:
+        background.add_task(
+            write_moderation_audit,
+            ModerationAuditRecord(
+                task_id=task.id,
+                item_id=task.item_id,
+                status=task.status,
+                is_violation=task.is_violation,
+                error_message=task.error_message,
+                trace_id=current_trace_id(),
+            ),
+            "/moderation_result/{task_id}",
+        )
     return ModerationResultResponse(
         task_id=task.id,
         status=task.status,

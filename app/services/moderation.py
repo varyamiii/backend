@@ -70,19 +70,26 @@ class ModerationProcessor:
 
     async def process(self, event: dict[str, Any]) -> bool:
         """Возвращает True, если результат сохранён, и False для дубля."""
+        if "event_id" not in event:
+            missing = [name for name in REQUIRED_EVENT_FIELDS if name not in event]
+            raise PermanentModerationError(f"В событии нет полей: {', '.join(missing)}")
+        event_id = str(event["event_id"])
+        try:
+            processed = await self._moderation.is_processed(event_id)
+        except DataAccessError as exc:
+            raise TemporaryModerationError(str(exc) or exc.detail) from exc
+        if processed:
+            logger.info("Событие {} уже обработано, предсказание пропущено", event_id)
+            return False
+
         missing = [name for name in REQUIRED_EVENT_FIELDS if name not in event]
         if missing:
             raise PermanentModerationError(f"В событии нет полей: {', '.join(missing)}")
         try:
-            event_id = str(event["event_id"])
             task_id = int(event["task_id"])
             item_id = int(event["item_id"])
         except (TypeError, ValueError) as exc:
             raise PermanentModerationError(f"Некорректное событие: {exc}") from exc
-
-        if await self._moderation.is_processed(event_id):
-            logger.info("Событие {} уже обработано, предсказание пропущено", event_id)
-            return False
 
         try:
             is_violation = await self._prediction.predict(item_id)
@@ -91,14 +98,27 @@ class ModerationProcessor:
         except (DataAccessError, ModelError) as exc:
             raise TemporaryModerationError(str(exc) or exc.detail) from exc
 
-        saved = await self._moderation.save_result(event_id, task_id, is_violation)
+        try:
+            saved = await self._moderation.save_result(event_id, task_id, is_violation)
+        except DataAccessError as exc:
+            raise TemporaryModerationError(str(exc) or exc.detail) from exc
         if not saved:
             logger.info("Событие {} отмечено параллельно, результат пропущен", event_id)
         return saved
 
-    async def mark_failed(self, task_id: int, error_message: str) -> None:
-        """Переводит задачу в failed после отправки сообщения в DLQ."""
-        await self._moderation.mark_failed(task_id, error_message)
+    async def mark_failed(
+        self,
+        task_id: int | None,
+        error_message: str,
+        *,
+        event_id: str | None = None,
+    ) -> bool:
+        """Переводит задачу в failed и отмечает событие обработанным."""
+        if event_id is None:
+            return await self._moderation.mark_failed(task_id, error_message)
+        return await self._moderation.mark_failed(
+            task_id, error_message, event_id=event_id
+        )
 
     async def e2e_seconds(self, task_id: int) -> float | None:
         """Возвращает время от создания задачи до сохранения результата."""

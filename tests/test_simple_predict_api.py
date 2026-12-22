@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.dependencies import get_item_repository
-from app.exceptions import DataAccessError
+from app.exceptions import DataAccessError, ServiceUnavailableError
 from app.main import app
 from app.repositories.items import ItemForPrediction, NewItem
 from tests.conftest import ItemFactory, UserFactory
@@ -74,6 +74,13 @@ class BrokenItemRepository:
         raise DataAccessError()
 
 
+class UnavailableItemRepository(BrokenItemRepository):
+    """Репозиторий, у которого ожидание свободного соединения из пула истекло."""
+
+    async def get_for_prediction(self, item_id: int) -> ItemForPrediction | None:
+        raise ServiceUnavailableError()
+
+
 async def test_database_failure_returns_500(client: TestClient) -> None:
     """Сбой базы даёт 500 с общим текстом."""
     app.dependency_overrides[get_item_repository] = lambda: BrokenItemRepository()
@@ -82,6 +89,16 @@ async def test_database_failure_returns_500(client: TestClient) -> None:
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Внутренняя ошибка сервиса"}
+
+
+async def test_pool_timeout_returns_503_with_detail(client: TestClient) -> None:
+    """Таймаут пула PostgreSQL даёт 503 с текстом недоступности сервиса."""
+    app.dependency_overrides[get_item_repository] = lambda: UnavailableItemRepository()
+
+    response = client.get("/simple_predict", params={"item_id": 1})
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Сервис временно недоступен"}
 
 
 def test_openapi_declares_boolean_response(client: TestClient) -> None:

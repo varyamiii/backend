@@ -38,23 +38,41 @@ curl "http://127.0.0.1:8000/simple_predict?item_id=1"
 
 Перед походом в базу сервис смотрит в кэш Redis, при промахе читает базу и записывает результат в кэш. Оценка объявления имитирует работу модели случайной паузой от 100 мс до 6 с, поэтому повторный запрос виден наглядно: первый занимает секунды, второй отдаётся из кэша за миллисекунды.
 
-## Настройки поведения модели
+## Настройки сервиса
 
-Переменные окружения лежат в `.env.example`, значения по умолчанию сохраняют поведение из ДЗ5.
+Переменные окружения перечислены в `.env.example`, значения по умолчанию сохраняют поведение из ДЗ5. Все чтения идут через геттеры `app/settings.py`: каждый геттер читает окружение при вызове, поэтому изменение переменной действует без переимпорта модулей, а тесты подменяют окружение через `monkeypatch`.
 
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
+| `LOG_LEVEL` | `INFO` | уровень логирования консоли: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `PROCESS_NAME` | `app` | имя процесса, задаёт файл лога `logs/<PROCESS_NAME>.log` |
+| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5435/hw` | строка подключения к PostgreSQL |
+| `DB_POOL_MIN_SIZE` | `1` | минимальный размер пула PostgreSQL |
+| `DB_POOL_MAX_SIZE` | `10` | максимальный размер пула PostgreSQL |
+| `DB_POOL_TIMEOUT_S` | `1.0` | предел ожидания свободного соединения из пула PostgreSQL, секунды |
+| `REDIS_URL` | `redis://localhost:6379/0` | строка подключения к Redis |
+| `REDIS_CONNECT_TIMEOUT_S` | `0.2` | таймаут подключения к Redis, секунды |
+| `REDIS_SOCKET_TIMEOUT_S` | `0.2` | таймаут операций сокета Redis, секунды |
+| `AUDIT_LOG_PATH` | `logs/predictions.jsonl` | путь журнала аудита решений |
+| `MONITOR_LOG_PATH` | `logs/moderation_monitor.log` | путь журнала монитора очереди |
+| `MONITOR_ALERT_AGE_SECONDS` | `600` | возраст самой старой задачи или строки outbox для флага `alert`, секунды |
+| `MONITOR_LOCK_KEY` | `5570757340934656513` | 64-битный ключ сессионной advisory-блокировки монитора |
 | `MODEL_DELAY_MIN_S` | `0.1` | нижняя граница случайной паузы модели, секунды |
 | `MODEL_DELAY_MAX_S` | `6` | верхняя граница случайной паузы модели, секунды |
 | `MODEL_FAILURE_RATE` | `0` | доля вызовов, падающих с `ModelError` |
 | `MODEL_TIMEOUT_S` | `3` | предел ожидания модели в `/predict`, `/simple_predict` и воркере |
 | `MODEL_MAX_CONCURRENCY` | `10` | число одновременных вызовов модели в синхронных ручках (bulkhead) |
 | `MODEL_QUEUE_TIMEOUT_S` | `0.5` | ожидание свободного слота модели до ответа 503 с Retry-After |
-| `DB_POOL_TIMEOUT_S` | `1.0` | предел ожидания свободного соединения из пула PostgreSQL |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | адрес брокера Kafka |
+| `KAFKA_GROUP_ID` | `moderation-worker` | идентификатор группы потребителя Kafka |
+| `KAFKA_REQUESTS_TOPIC` | `moderation.requests` | топик запросов модерации |
+| `KAFKA_DLQ_TOPIC` | `moderation.requests.dlq` | топик недоставленных сообщений |
 | `WORKER_METRICS_PORT` | `8001` | порт метрик воркера |
 | `RELAY_METRICS_PORT` | `8002` | порт метрик relay |
+| `OUTBOX_RETENTION_DAYS` | `7` | срок хранения опубликованных строк outbox, дни |
+| `PROCESSED_EVENTS_RETENTION_DAYS` | `7` | срок хранения отметок `processed_events`, дни |
 
-Таймауты клиента Redis заданы константой 0.2 секунды на подключение и операцию: при недоступном Redis запрос переходит на PostgreSQL, а не ждёт сеть.
+Таймауты Redis настраиваются переменными `REDIS_CONNECT_TIMEOUT_S` и `REDIS_SOCKET_TIMEOUT_S`, по умолчанию 0.2 секунды: при недоступном Redis запрос переходит на PostgreSQL, а не ждёт сеть.
 
 ## Асинхронная модерация
 
@@ -96,7 +114,7 @@ API пишет RED-метрики `http_requests_total{method,path,status}`, `ht
 
 ```bash
 python scripts/seed.py
-docker compose run --rm -e RATE=20 -e DURATION=30s k6 run /scripts/k6.js
+docker compose --profile load run --rm -e RATE=20 -e DURATION=30s k6 run /scripts/k6.js
 ```
 
 | RATE, запросов/с | Фактический RPS | p50 | p95 | p99 | Доля ошибок | Доля попаданий в кэш |
@@ -142,30 +160,39 @@ docker compose run --rm -e RATE=20 -e DURATION=30s k6 run /scripts/k6.js
 
 `X-Request-ID` middleware лежит в `app/core/tracing.py` и подключён в `app/main.py`. Заголовок `X-Request-ID` из запроса или новый UUID кладётся в `contextvars`, возвращается в заголовке ответа, сохраняется в колонке `trace_id` таблицы `outbox`. Relay передаёт его заголовком `trace_id` сообщения Kafka, воркер читает заголовок и кладёт в контекст на время обработки события. В лейблы метрик `trace_id` не попадает.
 
-`setup_logging` в `app/core/logging.py` пишет JSON-строки в stdout и `logs/<PROCESS_NAME>.log` (по умолчанию `logs/app.log`), поле `trace_id` берётся из контекста. В проверке процессы запущены с `PROCESS_NAME=api`, `PROCESS_NAME=relay`, `PROCESS_NAME=worker`. Один вызов и `grep` по логам всех процессов:
+`setup_logging` в `app/core/logging.py` пишет JSON-строки в stdout и `logs/<PROCESS_NAME>.log` (по умолчанию `logs/app.log`), поля строки: `time`, `level`, `logger`, `function`, `line`, `process`, `message`, `trace_id`. Поле `trace_id` берётся из контекста, при его отсутствии пишется `-`. В проверке процессы запущены с `PROCESS_NAME=api`, `PROCESS_NAME=relay`, `PROCESS_NAME=worker`. Перед проверкой база наполняется скриптом `scripts/seed.py`, затем один вызов, пауза на асинхронную обработку и `grep` по логам всех процессов:
 
 ```bash
-curl -i -X POST http://localhost:8000/async_predict -H 'X-Request-ID: trace-demo-1' -d '{"item_id": 1}'
+python scripts/seed.py
+curl -i -X POST http://localhost:8000/async_predict \
+  -H 'Content-Type: application/json' \
+  -H 'X-Request-ID: trace-demo-1' \
+  -d '{"item_id": 1}'
+sleep 5
 grep trace-demo-1 logs/api.log logs/relay.log logs/worker.log
 ```
 
 Строки API:
 
 ```json
-{"time": "...", "level": "INFO", "logger": "app.main", "function": "log_requests", "message": "POST /async_predict -> 200 за 1.5 мс", "trace_id": "trace-demo-1"}
+{"time": "...", "level": "INFO", "logger": "app.routers.moderation", "function": "async_predict", "line": 36, "process": 867126, "message": "async_predict item_id=1 task_id=1", "trace_id": "trace-demo-1"}
+{"time": "...", "level": "INFO", "logger": "app.main", "function": "log_requests", "line": 77, "process": 867126, "message": "POST /async_predict -> 200 за 11.5 мс", "trace_id": "trace-demo-1"}
 ```
 
-Строки relay:
+Строки relay: строка события получает `trace_id` запроса, итоговая строка пачки пишется с `trace_id` `"-"`.
 
 ```json
-{"time": "...", "level": "INFO", "logger": "jobs.outbox_relay", "message": "Relay отправил событие ...", "trace_id": "trace-demo-1"}
+{"time": "...", "level": "INFO", "logger": "app.repositories.moderation", "function": "publish_unpublished", "line": 303, "process": 867029, "message": "Relay отправил событие aed83652-0e4c-4edb-ac63-f5bc7cf2885d", "trace_id": "trace-demo-1"}
+{"time": "...", "level": "INFO", "logger": "app.repositories.moderation", "function": "publish_unpublished", "line": 316, "process": 867029, "message": "Relay отправил 1 событий", "trace_id": "-"}
 ```
 
-Строки воркера:
+Строка воркера:
 
 ```json
-{"time": "...", "level": "INFO", "logger": "__main__", "message": "Сообщение moderation.requests:0:5 обработано за 1 попыток", "trace_id": "trace-demo-1"}
+{"time": "...", "level": "INFO", "logger": "__main__", "function": "_handle_message", "line": 249, "process": 867031, "message": "Сообщение moderation.requests:0:5 обработано за 1 попыток", "trace_id": "trace-demo-1"}
 ```
+
+Значения `time`, `process`, идентификатора события, координат сообщения и номера строки зависят от запуска и версии кода; поля и тексты сообщений соответствуют `app/core/logging.py` и журналам проверки.
 
 ## Кэширование результатов
 
@@ -191,45 +218,45 @@ grep trace-demo-1 logs/api.log logs/relay.log logs/worker.log
 docker compose up -d --wait
 sh docker/redpanda/create_topics.sh
 pip install -r requirements.txt
-pgmigrate -d db -t latest migrate
+pgmigrate -d db -t latest -c postgresql://postgres:postgres@localhost:5435/hw migrate
 ```
 
-Топики `moderation.requests` на 3 партиции и `moderation.requests.dlq` на 1 партицию создаются скриптом. Redpanda Console доступна на `http://localhost:8080`. Переменные окружения перечислены в таблице настроек модели, также читаются `DATABASE_URL`, `REDIS_URL`, `KAFKA_BOOTSTRAP_SERVERS`, `AUDIT_LOG_PATH`, `MONITOR_LOG_PATH`.
+Топики `moderation.requests` на 3 партиции и `moderation.requests.dlq` на 1 партицию создаются скриптом. Redpanda Console доступна на `http://localhost:8080`. Все переменные окружения, значения по умолчанию и назначение перечислены в разделе «Настройки сервиса»; чтение идёт через `app/settings.py`.
 
 ## Запуск процессов
 
-Шаг 1, сервис: `fastapi dev app/main.py --host 0.0.0.0`. На Linux Prometheus в контейнере ходит к хосту через `host.docker.internal`, поэтому сервис должен слушать все интерфейсы.
+Шаг 1, сервис: `PROCESS_NAME=api uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log`. На Linux Prometheus в контейнере ходит к хосту через `host.docker.internal`, поэтому сервис должен слушать все интерфейсы. Флаг `--no-access-log` использован в нагрузочных замерах, чтобы не дублировать строки запросов: приложение само пишет строку в `app.main`. Для разработки допустим `fastapi dev app/main.py --host 0.0.0.0`, он добавляет свой access log. Лог процесса пишется в `logs/api.log`.
 
-Шаг 2, relay: `python -m jobs.outbox_relay`. Метрики на `:8002`.
+Шаг 2, relay: `PROCESS_NAME=relay python -m jobs.outbox_relay`. Метрики на `:8002` (переменная `RELAY_METRICS_PORT`), лог в `logs/relay.log`.
 
-Шаг 3, воркер: `python -m jobs.moderation_worker`. Метрики на `:8001`.
+Шаг 3, воркер: `PROCESS_NAME=worker python -m jobs.moderation_worker`. Метрики на `:8001` (переменная `WORKER_METRICS_PORT`), лог в `logs/worker.log`.
 
-Шаг 4, монитор: `python -m jobs.moderation_monitor`, строка для cron лежит в `jobs/crontab.example`, запуск раз в 5 минут. Монитор пишет в `logs/moderation_monitor.log` число задач в `pending` и возраст самой старой, число неотправленных строк outbox и возраст самой старой, число задач `failed` за последний час и флаг `"alert": true`, если самая старая задача в `pending` старше 10 минут. При недоступной базе пишется строка `"ok": false` с текстом ошибки. Наложение запусков запрещено через `fcntl.flock`.
+Шаг 4, монитор: `PROCESS_NAME=monitor python -m jobs.moderation_monitor`, строка для cron лежит в `jobs/crontab.example`, запуск раз в 5 минут. Лог процесса пишется в `logs/monitor.log`, строка метрик дописывается в `MONITOR_LOG_PATH` (`logs/moderation_monitor.log`). Монитор собирает число задач в `pending` и возраст самой старой, число неотправленных строк outbox и возраст самой старой, число задач `failed` за последний час и флаг `"alert": true`, если возраст самой старой задачи в `pending` или самой старой неотправленной строки outbox больше `MONITOR_ALERT_AGE_SECONDS` (по умолчанию 10 минут). Наложение запусков запрещено сессионной advisory-блокировкой PostgreSQL: монитор вызывает `pg_try_advisory_lock` с ключом `MONITOR_LOCK_KEY`; если блокировку взять не удалось, пропущенный запуск пишет `"ok": true, "skipped": true, "locked": true`. После сбора метрик монитор удаляет опубликованные строки outbox старше `OUTBOX_RETENTION_DAYS` и строки `processed_events` старше `PROCESSED_EVENTS_RETENTION_DAYS`, счётчики удаления пишутся в поля `outbox_cleanup_deleted` и `processed_events_cleanup_deleted`; индексы для этой очистки добавляет миграция V005. При ошибке базы пишется строка `"ok": false` с текстом ошибки.
 
-Шаг 5, нагрузка: `python scripts/seed.py`, затем `docker compose run --rm -e RATE=20 -e DURATION=30s k6 run /scripts/k6.js`.
+Шаг 5, нагрузка: `python scripts/seed.py`, затем `docker compose --profile load run --rm -e RATE=20 -e DURATION=30s k6 run /scripts/k6.js`.
 
-## Аудит предсказаний
+## Аудит решений
 
-После ответа `/predict` и `/simple_predict` фоновая задача FastAPI дописывает строку в `logs/predictions.jsonl`. Если сервис перезапустится сразу после ответа, запись аудита может потеряться: `BackgroundTasks` выполняется в процессе уже после отправки ответа, и при аварийной остановке задача не успевает отработать. Для задач модерации так не сделали, потому что потеря задачи недопустима: задача и событие пишутся в PostgreSQL в одной транзакции до ответа клиенту, поэтому перезапуск их не теряет.
+После ответа `/predict` и `/simple_predict` фоновая задача FastAPI дописывает строку в `logs/predictions.jsonl` с полями `timestamp`, `item_id`, `is_violation`, `endpoint`. Терминальные ответы `GET /moderation_result/{task_id}` со статусом `completed` или `failed` тоже дописывают строку через `BackgroundTasks` с полями `timestamp`, `task_id`, `item_id`, `status`, `is_violation`, `error_message`, `trace_id`, `endpoint`. Если сервис перезапустится сразу после ответа, запись аудита может потеряться: `BackgroundTasks` выполняется в процессе уже после отправки ответа, и при аварийной остановке задача не успевает отработать; это ограничение касается обоих видов аудита. Создание задачи модерации устроено иначе, потому что потеря задачи недопустима: задача и событие пишутся в PostgreSQL в одной транзакции до ответа клиенту, поэтому перезапуск их не теряет.
 
 ## Тесты
 
-`pytest` при поднятой базе и свободном Redis: 146 тестов. Интеграционные тесты помечены `@pytest.mark.integration`, запуск только их: `pytest -m integration`, только юнит-тесты: `pytest -m "not integration"`. Kafka в тестах не нужна: публикатор и потребитель подменяются, `asyncio.sleep` патчится, чтобы тесты не ждали backoff, задержка модели выключается переменными `MODEL_DELAY_MIN_S=0`, `MODEL_DELAY_MAX_S=0`. Данные готовятся фикстурами, перед каждым тестом таблицы и ключи кэша очищаются, повторный прогон даёт тот же результат.
+Тестов 180: 58 юнит и 122 интеграционных. Команды: `pytest -q -m "not integration"` запускает 58 юнит-тестов без PostgreSQL и Redis, потому что интеграционные фикстуры пропускаются по маркеру; `pytest -q -m integration` запускает 122 интеграционных теста при поднятой базе и свободном Redis; `pytest -q` запускает все 180 тестов. Интеграционные тесты помечены `@pytest.mark.integration`. Kafka в тестах не нужна: публикатор и потребитель подменяются, `asyncio.sleep` патчится, чтобы тесты не ждали backoff, задержка модели выключается переменными `MODEL_DELAY_MIN_S=0`, `MODEL_DELAY_MAX_S=0`. Данные готовятся фикстурами, перед каждым интеграционным тестом таблицы и ключи кэша очищаются, повторный прогон даёт тот же результат.
 
 ## База данных
 
-Схема лежит в `db/migrations`. Таблицы `users` и `items` связаны через `items.seller_id`, таблица `moderation_results` хранит задачи модерации, `outbox` хранит неотправленные события, `processed_events` хранит отметки об обработке, колонка `items.is_closed` отмечает закрытые объявления. Строка подключения задаётся переменной `DATABASE_URL`, по умолчанию `postgresql://postgres:postgres@localhost:5435/hw`. Схема OpenAPI доступна по адресу `http://127.0.0.1:8000/docs`.
+Схема лежит в `db/migrations`. Таблицы `users` и `items` связаны через `items.seller_id`, таблица `moderation_results` хранит задачи модерации, `outbox` хранит неотправленные события, `processed_events` хранит отметки об обработке, колонка `items.is_closed` отмечает закрытые объявления. Миграция V005 добавляет индексы `outbox_published_at_idx` и `processed_events_processed_at_idx` для очистки старых строк монитором. Строка подключения задаётся переменной `DATABASE_URL`, по умолчанию `postgresql://postgres:postgres@localhost:5435/hw`. Схема OpenAPI доступна по адресу `http://127.0.0.1:8000/docs`.
 
 ## Структура
 
-`app/routers/` обработчики, `app/services/` правило предсказания, обработка событий и закрытие объявления, `app/repositories/` доступ к данным, outbox и кэш Redis, `app/schemas/` схемы входа и выхода, `app/db.py` пул соединений, `app/core/` логирование, обработка ошибок, аудит, клиент Redis, метрики и middleware, `db/` миграции, `docker/redpanda/` создание топиков, `jobs/` relay, воркер, монитор и пример crontab, `observability/` конфигурация Prometheus, правила алертов и provisioning Grafana, `load/` сценарий k6, `scripts/` наполнение базы, `docs/` скриншоты, `tests/` тесты pytest.
+`app/settings.py` центральные настройки из переменных окружения, `app/routers/` обработчики, `app/services/` правило предсказания, обработка событий и закрытие объявления, `app/repositories/` доступ к данным, outbox и кэш Redis, `app/schemas/` схемы входа и выхода, `app/db.py` пул соединений, `app/core/` логирование, обработка ошибок, аудит, клиент Redis, метрики и middleware, `db/` миграции от V001 до V005, `docker/redpanda/` создание топиков, `jobs/` relay, воркер, монитор и пример crontab, `observability/` конфигурация Prometheus, правила алертов и provisioning Grafana, `load/` сценарий k6, `scripts/` наполнение базы, `docs/` скриншоты, `tests/` тесты pytest.
 
 ## Ограничения
 
 1. Правило учитывает признак подтверждения и количество изображений, текст и категория не разбираются.
 2. Поле `violations_qty` хранится в базе и в правиле не участвует.
 3. Аутентификация запросов отсутствует.
-4. Воркер при неожиданной ошибке продолжает чтение и не коммитит offset этого сообщения.
+4. При неожиданной ошибке воркер завершает цикл потребления без коммита offset текущего сообщения, после очистки ресурсов процесс выходит; сообщение будет доставлено заново при следующем запуске.
 5. Задержка модели имитируется случайной паузой, настоящая модель не подключена.
 6. Предел около 700 запросов в секунду измерен на одном процессе uvicorn и одном ядре; для большего трафика нужно несколько процессов или реплик.
 7. Нагрузочный генератор k6 работает в Docker на той же машине и на высоких темпах конкурирует за CPU с сервисом, поэтому фактический RPS падает вместе с ростом задержки.

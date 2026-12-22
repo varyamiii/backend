@@ -16,10 +16,23 @@ from app.core.tracing import current_trace_id, reset_trace_id, set_trace_id
 from app.db import acquired_connection
 from app.exceptions import DataAccessError, ServiceUnavailableError
 from app.repositories.predictions import PredictionCache
+from app.settings import kafka_dlq_topic, kafka_requests_topic
 
-REQUESTS_TOPIC = "moderation.requests"
-DLQ_TOPIC = "moderation.requests.dlq"
+DEFAULT_REQUESTS_TOPIC = "moderation.requests"
+DEFAULT_DLQ_TOPIC = "moderation.requests.dlq"
+REQUESTS_TOPIC = kafka_requests_topic()
+DLQ_TOPIC = kafka_dlq_topic()
 TASK_COLUMNS = "id, item_id, status, is_violation, error_message"
+
+
+def requests_topic() -> str:
+    """Возвращает топик запросов из настроек."""
+    return kafka_requests_topic()
+
+
+def dlq_topic() -> str:
+    """Возвращает топик DLQ из настроек."""
+    return kafka_dlq_topic()
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,8 +106,17 @@ class ModerationRepository(Protocol):
         """
         ...
 
-    async def mark_failed(self, task_id: int, error_message: str) -> None:
-        """Переводит задачу в статус failed с текстом ошибки."""
+    async def mark_failed(
+        self,
+        task_id: int | None,
+        error_message: str,
+        *,
+        event_id: str | None = None,
+    ) -> bool:
+        """Переводит задачу в статус failed и отмечает событие обработанным.
+
+        Возвращает False, если событие уже было отмечено как обработанное.
+        """
         ...
 
     async def task_e2e_seconds(self, task_id: int) -> float | None:
@@ -138,7 +160,7 @@ class PostgresModerationRepository:
                     VALUES ($1, $2, $3, $4::jsonb, $5)
                     """,
                     event_id,
-                    REQUESTS_TOPIC,
+                    requests_topic(),
                     str(item_id),
                     json.dumps(payload, ensure_ascii=False),
                     trace_id,
@@ -212,22 +234,42 @@ class PostgresModerationRepository:
             raise DataAccessError("Не удалось сохранить результат модерации") from exc
         return True
 
-    async def mark_failed(self, task_id: int, error_message: str) -> None:
+    async def mark_failed(
+        self,
+        task_id: int | None,
+        error_message: str,
+        *,
+        event_id: str | None = None,
+    ) -> bool:
         try:
-            async with acquired_connection(self._pool) as connection:
-                await connection.execute(
-                    """
-                    UPDATE moderation_results
-                    SET status = 'failed', error_message = $2, processed_at = now()
-                    WHERE id = $1
-                    """,
-                    task_id,
-                    error_message,
-                )
+            async with acquired_connection(self._pool) as connection, connection.transaction():
+                if event_id is not None:
+                    inserted = await connection.fetchval(
+                        """
+                        INSERT INTO processed_events (event_id)
+                        VALUES ($1)
+                        ON CONFLICT DO NOTHING
+                        RETURNING event_id
+                        """,
+                        event_id,
+                    )
+                    if inserted is None:
+                        return False
+                if task_id is not None:
+                    await connection.execute(
+                        """
+                        UPDATE moderation_results
+                        SET status = 'failed', error_message = $2, processed_at = now()
+                        WHERE id = $1
+                        """,
+                        task_id,
+                        error_message,
+                    )
         except TimeoutError as exc:
             raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError("Не удалось обновить задачу модерации") from exc
+        return True
 
     async def task_e2e_seconds(self, task_id: int) -> float | None:
         try:
@@ -359,9 +401,23 @@ class CachedModerationRepository:
             await self._cache.delete_task_result(task_id)
         return saved
 
-    async def mark_failed(self, task_id: int, error_message: str) -> None:
-        await self._repository.mark_failed(task_id, error_message)
-        await self._cache.delete_task_result(task_id)
+    async def mark_failed(
+        self,
+        task_id: int | None,
+        error_message: str,
+        *,
+        event_id: str | None = None,
+    ) -> bool:
+        if event_id is None:
+            result = await self._repository.mark_failed(task_id, error_message)
+            marked = result is not False
+        else:
+            marked = await self._repository.mark_failed(
+                task_id, error_message, event_id=event_id
+            )
+        if marked and task_id is not None:
+            await self._cache.delete_task_result(task_id)
+        return marked
 
     async def task_e2e_seconds(self, task_id: int) -> float | None:
         return await self._repository.task_e2e_seconds(task_id)

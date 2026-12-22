@@ -7,18 +7,22 @@
 
 from __future__ import annotations
 
-import os
+import sys
+from pathlib import Path
 
 import psycopg2
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.settings import database_url
+
 SELLERS_QTY = 20
 ITEMS_QTY = 1000
 
 
 def main() -> None:
     """Очищает таблицы и вставляет детерминированный набор данных."""
-    with psycopg2.connect(DATABASE_URL) as connection, connection.cursor() as cursor:
+    with psycopg2.connect(database_url()) as connection, connection.cursor() as cursor:
         cursor.execute(
             "TRUNCATE moderation_results, processed_events, outbox, items, users "
             "RESTART IDENTITY CASCADE"

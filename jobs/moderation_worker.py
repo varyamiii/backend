@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import random
+import signal
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+import asyncpg
+from aiokafka import AIOKafkaConsumer
+from aiokafka.structs import TopicPartition
 from loguru import logger
 from prometheus_client import start_http_server
 
@@ -38,19 +40,19 @@ from app.services.moderation import (
     TemporaryModerationError,
 )
 from app.services.simple_prediction import SimplePredictionService
+from app.settings import worker_metrics_port
 from jobs.kafka import (
-    CONSUMER_GROUP,
-    DLQ_TOPIC,
-    REQUESTS_TOPIC,
     KafkaPublisher,
-    bootstrap_servers,
+    create_consumer,
+    create_publisher,
+    dlq_topic,
 )
 
 MAX_ATTEMPTS = 3
 BASE_DELAY_SECONDS = 0.5
 MAX_DELAY_SECONDS = 30.0
 JITTER_SECONDS = 0.5
-DEFAULT_METRICS_PORT = 8001
+FETCH_TIMEOUT_MS = 500
 
 
 def backoff_delay(
@@ -116,7 +118,7 @@ async def send_to_dlq(
     trace_id = current_trace_id()
     await send_with_headers(
         publisher,
-        DLQ_TOPIC,
+        dlq_topic(),
         key or b"",
         json.dumps(body, ensure_ascii=False, default=str).encode(),
         [("trace_id", trace_id.encode())] if trace_id else None,
@@ -200,11 +202,25 @@ async def _handle_message(
     coordinates = f"{topic}:{partition}:{offset}"
     try:
         event = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         await send_to_dlq(
             publisher,
             raw.decode(errors="replace"),
             PermanentModerationError(f"Некорректный JSON: {exc}"),
+            0,
+            key=key,
+            topic=topic,
+            partition=partition,
+            offset=offset,
+        )
+        MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
+        return
+
+    if not isinstance(event, dict):
+        await send_to_dlq(
+            publisher,
+            event,
+            PermanentModerationError("Событие должно быть JSON-объектом"),
             0,
             key=key,
             topic=topic,
@@ -234,69 +250,127 @@ async def _handle_message(
             partition=partition,
             offset=offset,
         )
-        task_id = event.get("task_id") if isinstance(event, dict) else None
-        if task_id is not None:
-            await processor.mark_failed(int(task_id), str(exc))
+        event_id, task_id = _event_refs(event)
+        if event_id is not None:
+            await processor.mark_failed(task_id, str(exc), event_id=event_id)
+        elif task_id is not None:
+            await processor.mark_failed(task_id, str(exc))
         MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
     else:
         if saved:
             MODERATION_MESSAGES_TOTAL.labels(status="completed").inc()
-            task_id = event.get("task_id") if isinstance(event, dict) else None
+            _, task_id = _event_refs(event)
             if task_id is not None:
-                await observe_e2e_seconds(processor, int(task_id))
+                await observe_e2e_seconds(processor, task_id)
         else:
             MODERATION_MESSAGES_TOTAL.labels(status="duplicate").inc()
         logger.info("Сообщение {} обработано за {} попыток", coordinates, attempts)
 
 
-async def run_forever() -> None:
+def _event_refs(event: dict[str, Any]) -> tuple[str | None, int | None]:
+    """Достаёт event_id и task_id, не доверяя типам полей."""
+    raw_event_id = event.get("event_id")
+    event_id = str(raw_event_id) if raw_event_id is not None else None
+    raw_task_id = event.get("task_id")
+    task_id: int | None = None
+    if raw_task_id is not None:
+        try:
+            task_id = int(raw_task_id)
+        except (TypeError, ValueError):
+            task_id = None
+    return event_id, task_id
+
+
+async def consume_messages(
+    consumer: AIOKafkaConsumer,
+    processor: ModerationProcessor,
+    publisher: EventPublisher,
+    stop_event: asyncio.Event,
+) -> None:
+    """Обрабатывает сообщения и коммитит offset каждого обработанного.
+
+    При неожиданной ошибке цикл завершается без коммита текущего offset,
+    поэтому сообщение остаётся необработанным и будет доставлено заново.
+    """
+    while not stop_event.is_set():
+        batches = await consumer.getmany(timeout_ms=FETCH_TIMEOUT_MS, max_records=1)
+        for batch in batches.values():
+            for message in batch:
+                try:
+                    await handle_message(
+                        processor,
+                        publisher,
+                        message.value or b"",
+                        key=message.key,
+                        topic=message.topic,
+                        partition=message.partition,
+                        offset=message.offset,
+                        headers=message.headers,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Неожиданная ошибка на {}:{}:{}",
+                        message.topic,
+                        message.partition,
+                        message.offset,
+                    )
+                    return
+                await consumer.commit(
+                    {TopicPartition(message.topic, message.partition): message.offset + 1}
+                )
+
+
+async def run_forever(stop_event: asyncio.Event | None = None) -> None:
     """Читает топик запросов и коммитит offset только после обработки."""
-    start_http_server(int(os.getenv("WORKER_METRICS_PORT", str(DEFAULT_METRICS_PORT))))
-    pool = await create_pool()
-    repository = PostgresModerationRepository(pool)
-    processor = ModerationProcessor(
-        SimplePredictionService(PostgresItemRepository(pool), bulkhead=False),
-        repository,
-    )
-    consumer = AIOKafkaConsumer(
-        REQUESTS_TOPIC,
-        bootstrap_servers=bootstrap_servers(),
-        group_id=CONSUMER_GROUP,
-        enable_auto_commit=False,
-        auto_offset_reset="earliest",
-    )
-    producer = AIOKafkaProducer(bootstrap_servers=bootstrap_servers())
-    publisher = KafkaPublisher(producer)
-    await consumer.start()
-    await publisher.start()
+    port = worker_metrics_port()
     try:
-        async for message in consumer:
-            try:
-                await handle_message(
-                    processor,
-                    publisher,
-                    message.value or b"",
-                    key=message.key,
-                    topic=message.topic,
-                    partition=message.partition,
-                    offset=message.offset,
-                    headers=message.headers,
-                )
-            except Exception:
-                # shortcut: неожиданная ошибка не коммитит offset, но и не
-                # останавливает чтение, при рестарте сообщение вернётся в работу.
-                logger.exception(
-                    "Неожиданная ошибка на {}:{}:{}",
-                    message.topic,
-                    message.partition,
-                    message.offset,
-                )
-                continue
-            await consumer.commit()
+        start_http_server(port)
+    except OSError as exc:
+        logger.warning("Порт метрик {} занят, сервер метрик не запущен: {}", port, exc)
+
+    stop = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    pool: asyncpg.Pool | None = None
+    consumer: AIOKafkaConsumer | None = None
+    publisher: KafkaPublisher | None = None
+    try:
+        pool = await create_pool()
+        repository = PostgresModerationRepository(pool)
+        processor = ModerationProcessor(
+            SimplePredictionService(PostgresItemRepository(pool), bulkhead=False),
+            repository,
+        )
+        consumer = create_consumer()
+        publisher = create_publisher()
+        await consumer.start()
+        await publisher.start()
+        await consume_messages(consumer, processor, publisher, stop)
     finally:
-        await publisher.stop()
-        await consumer.stop()
-        await pool.close()
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+        if publisher is not None:
+            try:
+                await publisher.stop()
+            except Exception as exc:
+                logger.warning("Воркер: ошибка остановки публикатора: {}", exc)
+        if consumer is not None:
+            try:
+                await consumer.stop()
+            except Exception as exc:
+                logger.warning("Воркер: ошибка остановки потребителя: {}", exc)
+        if pool is not None:
+            try:
+                await pool.close()
+            except Exception as exc:
+                logger.warning("Воркер: ошибка закрытия пула: {}", exc)
 
 
 def main() -> None:
