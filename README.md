@@ -143,6 +143,8 @@ docker compose --profile load run --rm -e RATE=20 -e DURATION=30s k6 run /script
 
 ![Дашборд Grafana во время тяжёлого прогона](docs/dashboard_load.png)
 
+Демонстрация сервиса на видео: `docs/screencast.mp4`. Файл показывает синхронный прогноз и кэш Redis, дашборд Grafana, асинхронную модерацию через outbox и Kafka и один `trace_id` в логах API, relay и worker.
+
 ## Бонус: bulkhead и load shedding
 
 Синхронные ручки `/predict` и `/simple_predict` проходят вызов модели через `asyncio.Semaphore` на `MODEL_MAX_CONCURRENCY` слотов. Если слот не освободился за `MODEL_QUEUE_TIMEOUT_S`, запрос сразу получает `503` с заголовком `Retry-After: 1`, метрика `model_rejected_total` растёт, в лог пишется WARNING `Очередь к модели переполнена, запрос отклонён` с `trace_id`, а запрос не копится в очереди. Воркер и `/async_predict` bulkhead не используют: тяжёлую модель разгружает не синхронная ручка, а очередь Kafka. Занятость слотов показывает gauge `model_in_flight`.
