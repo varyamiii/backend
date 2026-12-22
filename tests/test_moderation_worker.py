@@ -8,6 +8,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from prometheus_client import REGISTRY
 
 import jobs.moderation_worker as worker
 from app.repositories.moderation import PostgresModerationRepository
@@ -256,3 +257,106 @@ def test_backoff_jitter_within_bounds(attempt: int) -> None:
 def _restore_sleep() -> Iterator[None]:
     """Страховка: тест не должен оставлять подмененный asyncio.sleep."""
     yield
+
+
+def _metric(name: str, labels: dict[str, str] | None = None) -> float:
+    """Возвращает текущее значение метрики, ноль если ряда ещё нет."""
+    value = REGISTRY.get_sample_value(name, labels)
+    return 0.0 if value is None else float(value)
+
+
+@pytest.mark.integration
+async def test_worker_counts_retries_and_e2e(
+    pool: asyncpg.Pool,
+    user_factory: UserFactory,
+    item_factory: ItemFactory,
+    sleeps: list[float],
+) -> None:
+    """Временные ошибки увеличивают метрики повторов и времени задачи."""
+    repository, event, _ = await make_event(pool, user_factory, item_factory)
+    prediction = FakePrediction(
+        TemporaryModerationError("db"),
+        TemporaryModerationError("db"),
+        False,
+    )
+    processor = ModerationProcessor(prediction, repository)
+    publisher = FakePublisher()
+    retries_before = _metric("moderation_retries_total")
+    dlq_before = _metric("moderation_dlq_total")
+    completed_before = _metric("moderation_messages_total", {"status": "completed"})
+    e2e_before = _metric("moderation_task_e2e_seconds_count")
+
+    await worker.handle_message(
+        processor,
+        publisher,
+        json.dumps(event).encode(),
+        key=b"1",
+        topic=REQUESTS_TOPIC,
+        partition=0,
+        offset=1,
+    )
+
+    assert _metric("moderation_retries_total") - retries_before == 2
+    assert _metric("moderation_dlq_total") == dlq_before
+    assert _metric("moderation_messages_total", {"status": "completed"}) - completed_before == 1
+    assert _metric("moderation_task_e2e_seconds_count") - e2e_before == 1
+
+
+@pytest.mark.integration
+async def test_worker_counts_dlq_messages(
+    pool: asyncpg.Pool,
+    user_factory: UserFactory,
+    item_factory: ItemFactory,
+    sleeps: list[float],
+) -> None:
+    """Постоянная ошибка увеличивает метрики DLQ и failed, повторов не считает."""
+    repository, event, _ = await make_event(pool, user_factory, item_factory)
+    processor = ModerationProcessor(FakePrediction(PermanentModerationError("gone")), repository)
+    publisher = FakePublisher()
+    dlq_before = _metric("moderation_dlq_total")
+    retries_before = _metric("moderation_retries_total")
+    failed_before = _metric("moderation_messages_total", {"status": "failed"})
+
+    await worker.handle_message(
+        processor,
+        publisher,
+        json.dumps(event).encode(),
+        key=b"1",
+        topic=REQUESTS_TOPIC,
+        partition=0,
+        offset=1,
+    )
+
+    assert _metric("moderation_dlq_total") - dlq_before == 1
+    assert _metric("moderation_retries_total") == retries_before
+    assert _metric("moderation_messages_total", {"status": "failed"}) - failed_before == 1
+
+
+@pytest.mark.integration
+async def test_worker_counts_exhausted_retries_in_dlq(
+    pool: asyncpg.Pool,
+    user_factory: UserFactory,
+    item_factory: ItemFactory,
+    sleeps: list[float],
+) -> None:
+    """Исчерпанные повторы увеличивают DLQ и число повторов."""
+    repository, event, _ = await make_event(pool, user_factory, item_factory)
+    processor = ModerationProcessor(
+        FakePrediction(TemporaryModerationError("timeout")), repository
+    )
+    publisher = FakePublisher()
+    dlq_before = _metric("moderation_dlq_total")
+    retries_before = _metric("moderation_retries_total")
+
+    await worker.handle_message(
+        processor,
+        publisher,
+        json.dumps(event).encode(),
+        key=b"1",
+        topic=REQUESTS_TOPIC,
+        partition=0,
+        offset=1,
+    )
+
+    assert _metric("moderation_dlq_total") - dlq_before == 1
+    assert _metric("moderation_retries_total") - retries_before == worker.MAX_ATTEMPTS - 1

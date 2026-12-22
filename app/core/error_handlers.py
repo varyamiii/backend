@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from app.exceptions import DomainError
+from app.exceptions import DomainError, ModelOverloadedError
 
 INTERNAL_ERROR_DETAIL = "Внутренняя ошибка сервиса"
 
@@ -20,8 +20,13 @@ async def domain_error_handler(request: Request, exc: DomainError) -> JSONRespon
     """
     logger.error("Ошибка предметной области на {} {}: {}", request.method, request.url.path, exc)
 
-    detail = INTERNAL_ERROR_DETAIL if exc.status_code >= 500 else str(exc) or exc.detail
-    return JSONResponse(status_code=exc.status_code, content={"detail": detail})
+    detail = INTERNAL_ERROR_DETAIL if exc.status_code == 500 else str(exc) or exc.detail
+    headers = (
+        {"Retry-After": exc.retry_after}
+        if isinstance(exc, ModelOverloadedError)
+        else None
+    )
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail}, headers=headers)
 
 
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

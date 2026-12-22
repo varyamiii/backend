@@ -25,8 +25,10 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault(
     "AUDIT_LOG_PATH", str(Path(tempfile.gettempdir()) / "hw_tests_predictions.jsonl")
 )
-# Имитация задержки модели выключена, иначе тесты ждут секунды.
-os.environ["MODEL_DELAY_MAX_SECONDS"] = "0"
+# Имитация задержки и отказов модели выключена, иначе тесты ждут секунды.
+os.environ["MODEL_DELAY_MIN_S"] = "0"
+os.environ["MODEL_DELAY_MAX_S"] = "0"
+os.environ["MODEL_FAILURE_RATE"] = "0"
 
 VALID_PAYLOAD: dict[str, Any] = {
     "seller_id": 42,

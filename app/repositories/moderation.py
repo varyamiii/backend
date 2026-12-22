@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import uuid
 from dataclasses import dataclass
@@ -11,7 +12,9 @@ from typing import Protocol
 import asyncpg
 from loguru import logger
 
-from app.exceptions import DataAccessError
+from app.core.tracing import current_trace_id, reset_trace_id, set_trace_id
+from app.db import acquired_connection
+from app.exceptions import DataAccessError, ServiceUnavailableError
 from app.repositories.predictions import PredictionCache
 
 REQUESTS_TOPIC = "moderation.requests"
@@ -43,9 +46,29 @@ class OutboxEvent:
 class EventPublisher(Protocol):
     """Публикатор событий, в рабочем процессе это Kafka."""
 
-    async def send_and_wait(self, topic: str, key: bytes, value: bytes) -> None:
+    async def send_and_wait(
+        self,
+        topic: str,
+        key: bytes,
+        value: bytes,
+        headers: list[tuple[str, bytes]] | None = None,
+    ) -> None:
         """Публикует сообщение и дожидается подтверждения брокера."""
         ...
+
+
+async def send_with_headers(
+    publisher: EventPublisher,
+    topic: str,
+    key: bytes,
+    value: bytes,
+    headers: list[tuple[str, bytes]] | None,
+) -> None:
+    """Передаёт headers, если публикатор их поддерживает, иначе зовёт старый метод."""
+    if headers and "headers" in inspect.signature(publisher.send_and_wait).parameters:
+        await publisher.send_and_wait(topic, key, value, headers=headers)
+        return
+    await publisher.send_and_wait(topic, key, value)
 
 
 class ModerationRepository(Protocol):
@@ -74,6 +97,10 @@ class ModerationRepository(Protocol):
         """Переводит задачу в статус failed с текстом ошибки."""
         ...
 
+    async def task_e2e_seconds(self, task_id: int) -> float | None:
+        """Возвращает время от создания задачи до сохранения результата."""
+        ...
+
     async def publish_unpublished(self, publisher: EventPublisher, limit: int = 100) -> int:
         """Публикует неотправленные события и возвращает их число."""
         ...
@@ -87,6 +114,7 @@ class PostgresModerationRepository:
 
     async def create_task(self, item_id: int) -> int:
         event_id = str(uuid.uuid4())
+        trace_id = current_trace_id() or "-"
         payload = {
             "event_id": event_id,
             "task_id": None,
@@ -94,7 +122,7 @@ class PostgresModerationRepository:
             "created_at": datetime.now(UTC).isoformat(),
         }
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with acquired_connection(self._pool) as connection, connection.transaction():
                 task_id = await connection.fetchval(
                     """
                     INSERT INTO moderation_results (item_id, status)
@@ -106,23 +134,29 @@ class PostgresModerationRepository:
                 payload["task_id"] = task_id
                 await connection.execute(
                     """
-                    INSERT INTO outbox (event_id, topic, key, payload)
-                    VALUES ($1, $2, $3, $4::jsonb)
+                    INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+                    VALUES ($1, $2, $3, $4::jsonb, $5)
                     """,
                     event_id,
                     REQUESTS_TOPIC,
                     str(item_id),
                     json.dumps(payload, ensure_ascii=False),
+                    trace_id,
                 )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError("Не удалось создать задачу модерации") from exc
         return task_id
 
     async def get(self, task_id: int) -> ModerationTask | None:
         try:
-            row = await self._pool.fetchrow(
-                f"SELECT {TASK_COLUMNS} FROM moderation_results WHERE id = $1", task_id
-            )
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    f"SELECT {TASK_COLUMNS} FROM moderation_results WHERE id = $1", task_id
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         if row is None:
@@ -137,17 +171,21 @@ class PostgresModerationRepository:
 
     async def is_processed(self, event_id: str) -> bool:
         try:
-            return bool(
-                await self._pool.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", event_id
+            async with acquired_connection(self._pool) as connection:
+                return bool(
+                    await connection.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)",
+                        event_id,
+                    )
                 )
-            )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
 
     async def save_result(self, event_id: str, task_id: int, is_violation: bool) -> bool:
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with acquired_connection(self._pool) as connection, connection.transaction():
                 inserted = await connection.fetchval(
                     """
                     INSERT INTO processed_events (event_id)
@@ -168,23 +206,63 @@ class PostgresModerationRepository:
                     task_id,
                     is_violation,
                 )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError("Не удалось сохранить результат модерации") from exc
         return True
 
     async def mark_failed(self, task_id: int, error_message: str) -> None:
         try:
-            await self._pool.execute(
-                """
-                UPDATE moderation_results
-                SET status = 'failed', error_message = $2, processed_at = now()
-                WHERE id = $1
-                """,
-                task_id,
-                error_message,
-            )
+            async with acquired_connection(self._pool) as connection:
+                await connection.execute(
+                    """
+                    UPDATE moderation_results
+                    SET status = 'failed', error_message = $2, processed_at = now()
+                    WHERE id = $1
+                    """,
+                    task_id,
+                    error_message,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError("Не удалось обновить задачу модерации") from exc
+
+    async def task_e2e_seconds(self, task_id: int) -> float | None:
+        try:
+            async with acquired_connection(self._pool) as connection:
+                value = await connection.fetchval(
+                    """
+                    SELECT EXTRACT(EPOCH FROM (processed_at - created_at))
+                    FROM moderation_results
+                    WHERE id = $1 AND processed_at IS NOT NULL
+                    """,
+                    task_id,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
+        except asyncpg.PostgresError as exc:
+            raise DataAccessError("Не удалось прочитать время задачи модерации") from exc
+        return None if value is None else float(value)
+
+    async def outbox_stats(self) -> tuple[int, float]:
+        """Возвращает число неотправленных строк outbox и возраст самой старой."""
+        try:
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    """
+                    SELECT count(*) AS qty,
+                           COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0) AS oldest
+                    FROM outbox
+                    WHERE published_at IS NULL
+                    """
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
+        except asyncpg.PostgresError as exc:
+            raise DataAccessError("Не удалось прочитать состояние outbox") from exc
+        return int(row["qty"]), float(row["oldest"])
 
     async def publish_unpublished(self, publisher: EventPublisher, limit: int = 100) -> int:
         """Публикует пачку событий под блокировкой строк.
@@ -194,10 +272,10 @@ class PostgresModerationRepository:
         одной транзакции: сбой Kafka откатывает отметку и событие уходит снова.
         """
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with acquired_connection(self._pool) as connection, connection.transaction():
                 rows = await connection.fetch(
                     """
-                    SELECT event_id, topic, key, payload
+                    SELECT event_id, topic, key, payload, trace_id
                     FROM outbox
                     WHERE published_at IS NULL
                     ORDER BY created_at
@@ -207,16 +285,31 @@ class PostgresModerationRepository:
                     limit,
                 )
                 for row in rows:
-                    await publisher.send_and_wait(
-                        row["topic"],
-                        row["key"].encode(),
-                        row["payload"].encode(),
-                    )
+                    trace_id = row["trace_id"]
+                    token = set_trace_id(None if trace_id in (None, "-") else trace_id)
+                    try:
+                        headers = (
+                            [("trace_id", trace_id.encode())]
+                            if trace_id not in (None, "-")
+                            else None
+                        )
+                        await send_with_headers(
+                            publisher,
+                            row["topic"],
+                            row["key"].encode(),
+                            row["payload"].encode(),
+                            headers,
+                        )
+                        logger.info("Relay отправил событие {}", row["event_id"])
+                    finally:
+                        reset_trace_id(token)
                 if rows:
                     await connection.execute(
                         "UPDATE outbox SET published_at = now() WHERE event_id = ANY($1::text[])",
                         [row["event_id"] for row in rows],
                     )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError("Не удалось опубликовать события outbox") from exc
         if rows:
@@ -269,6 +362,9 @@ class CachedModerationRepository:
     async def mark_failed(self, task_id: int, error_message: str) -> None:
         await self._repository.mark_failed(task_id, error_message)
         await self._cache.delete_task_result(task_id)
+
+    async def task_e2e_seconds(self, task_id: int) -> float | None:
+        return await self._repository.task_e2e_seconds(task_id)
 
     async def publish_unpublished(self, publisher: EventPublisher, limit: int = 100) -> int:
         return await self._repository.publish_unpublished(publisher, limit)

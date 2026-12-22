@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncpg
 import pytest
 
-from app.exceptions import DataAccessError
+from app.exceptions import DataAccessError, ServiceUnavailableError
 from app.repositories.items import NewItem, PostgresItemRepository
 from app.repositories.users import NewUser, PostgresUserRepository
-from tests.conftest import ItemFactory, UserFactory
+from tests.conftest import DATABASE_URL, ItemFactory, UserFactory
 
 
 async def test_create_user_returns_record_with_id(pool: asyncpg.Pool) -> None:
@@ -104,3 +104,22 @@ async def test_create_item_with_unknown_seller_raises_data_access_error(
 
 # Тесты работают с PostgreSQL и Redis.
 pytestmark = pytest.mark.integration
+
+
+
+@pytest.mark.integration
+async def test_pool_acquire_timeout_becomes_service_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Занятый пул из одного соединения даёт ServiceUnavailableError без ожидания."""
+    test_pool = await asyncpg.create_pool(dsn=DATABASE_URL, min_size=1, max_size=1)
+    held = await test_pool.acquire()
+    try:
+        monkeypatch.setenv("DB_POOL_TIMEOUT_S", "0.05")
+        repository = PostgresItemRepository(test_pool)
+
+        with pytest.raises(ServiceUnavailableError):
+            await repository.get_for_prediction(1)
+    finally:
+        await test_pool.release(held)
+        await test_pool.close()

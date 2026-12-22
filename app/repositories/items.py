@@ -7,7 +7,8 @@ from typing import Protocol
 
 import asyncpg
 
-from app.exceptions import DataAccessError
+from app.db import acquired_connection
+from app.exceptions import DataAccessError, ServiceUnavailableError
 
 ITEM_COLUMNS = "id, seller_id, name, description, category, images_qty"
 
@@ -76,25 +77,28 @@ class PostgresItemRepository:
 
     async def create(self, item: NewItem) -> Item:
         try:
-            row = await self._pool.fetchrow(
-                f"""
-                INSERT INTO items (seller_id, name, description, category, images_qty)
-                VALUES ($1, $2, $3, $4, $5)
-                RETURNING {ITEM_COLUMNS}
-                """,
-                item.seller_id,
-                item.name,
-                item.description,
-                item.category,
-                item.images_qty,
-            )
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    f"""
+                    INSERT INTO items (seller_id, name, description, category, images_qty)
+                    VALUES ($1, $2, $3, $4, $5)
+                    RETURNING {ITEM_COLUMNS}
+                    """,
+                    item.seller_id,
+                    item.name,
+                    item.description,
+                    item.category,
+                    item.images_qty,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         return _to_item(row)
 
     async def close(self, item_id: int) -> list[int] | None:
         try:
-            async with self._pool.acquire() as connection, connection.transaction():
+            async with acquired_connection(self._pool) as connection, connection.transaction():
                 closed = await connection.fetchval(
                     "UPDATE items SET is_closed = true WHERE id = $1 RETURNING id",
                     item_id,
@@ -105,22 +109,27 @@ class PostgresItemRepository:
                     "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id",
                     item_id,
                 )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         return [row["id"] for row in rows]
 
     async def get_for_prediction(self, item_id: int) -> ItemForPrediction | None:
         try:
-            row = await self._pool.fetchrow(
-                """
-                SELECT i.id, i.name, i.description, i.category, i.images_qty,
-                       u.is_verified, u.violations_qty
-                FROM items AS i
-                JOIN users AS u ON u.id = i.seller_id
-                WHERE i.id = $1
-                """,
-                item_id,
-            )
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    """
+                    SELECT i.id, i.name, i.description, i.category, i.images_qty,
+                           u.is_verified, u.violations_qty
+                    FROM items AS i
+                    JOIN users AS u ON u.id = i.seller_id
+                    WHERE i.id = $1
+                    """,
+                    item_id,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         if row is None:

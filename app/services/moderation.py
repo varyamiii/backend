@@ -6,7 +6,12 @@ from typing import Any
 
 from loguru import logger
 
-from app.exceptions import DataAccessError, ItemNotFoundError, NotFoundError
+from app.exceptions import (
+    DataAccessError,
+    ItemNotFoundError,
+    ModelError,
+    NotFoundError,
+)
 from app.repositories.items import ItemRepository
 from app.repositories.moderation import ModerationRepository, ModerationTask
 from app.services.simple_prediction import SimplePredictionService
@@ -83,8 +88,8 @@ class ModerationProcessor:
             is_violation = await self._prediction.predict(item_id)
         except ItemNotFoundError as exc:
             raise PermanentModerationError(str(exc)) from exc
-        except DataAccessError as exc:
-            raise TemporaryModerationError(str(exc)) from exc
+        except (DataAccessError, ModelError) as exc:
+            raise TemporaryModerationError(str(exc) or exc.detail) from exc
 
         saved = await self._moderation.save_result(event_id, task_id, is_violation)
         if not saved:
@@ -94,3 +99,7 @@ class ModerationProcessor:
     async def mark_failed(self, task_id: int, error_message: str) -> None:
         """Переводит задачу в failed после отправки сообщения в DLQ."""
         await self._moderation.mark_failed(task_id, error_message)
+
+    async def e2e_seconds(self, task_id: int) -> float | None:
+        """Возвращает время от создания задачи до сохранения результата."""
+        return await self._moderation.task_e2e_seconds(task_id)

@@ -7,18 +7,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from loguru import logger
+from prometheus_client import start_http_server
 
 from app.core.logging import setup_logging
+from app.core.tracing import current_trace_id, reset_trace_id, set_trace_id
+from app.core.worker_metrics import (
+    MODERATION_DLQ_TOTAL,
+    MODERATION_MESSAGES_TOTAL,
+    MODERATION_RETRIES_TOTAL,
+    MODERATION_TASK_E2E_SECONDS,
+)
 from app.db import create_pool
 from app.repositories.items import PostgresItemRepository
-from app.repositories.moderation import EventPublisher, PostgresModerationRepository
+from app.repositories.moderation import (
+    EventPublisher,
+    PostgresModerationRepository,
+    send_with_headers,
+)
 from app.services.moderation import (
     ModerationProcessor,
     PermanentModerationError,
@@ -37,6 +50,7 @@ MAX_ATTEMPTS = 3
 BASE_DELAY_SECONDS = 0.5
 MAX_DELAY_SECONDS = 30.0
 JITTER_SECONDS = 0.5
+DEFAULT_METRICS_PORT = 8001
 
 
 def backoff_delay(
@@ -72,6 +86,7 @@ async def handle_with_retry[T](
         except TemporaryModerationError:
             if attempt == last_attempt:
                 raise
+            MODERATION_RETRIES_TOTAL.inc()
             await asyncio.sleep(backoff_delay(attempt))
     raise AssertionError("Цикл повторов завершился без результата")
 
@@ -98,11 +113,15 @@ async def send_to_dlq(
         "partition": partition,
         "offset": offset,
     }
-    await publisher.send_and_wait(
+    trace_id = current_trace_id()
+    await send_with_headers(
+        publisher,
         DLQ_TOPIC,
         key or b"",
         json.dumps(body, ensure_ascii=False, default=str).encode(),
+        [("trace_id", trace_id.encode())] if trace_id else None,
     )
+    MODERATION_DLQ_TOTAL.inc()
     logger.warning(
         "Сообщение {}:{}:{} отправлено в DLQ после {} попыток: {}",
         topic,
@@ -113,7 +132,55 @@ async def send_to_dlq(
     )
 
 
+async def observe_e2e_seconds(processor: ModerationProcessor, task_id: int) -> None:
+    """Пишет в гистограмму время задачи от создания до сохранения результата."""
+    try:
+        seconds = await processor.e2e_seconds(task_id)
+    except Exception as exc:
+        logger.warning("Не удалось измерить время задачи {}: {}", task_id, exc)
+        return
+    if seconds is not None:
+        MODERATION_TASK_E2E_SECONDS.observe(max(0.0, seconds))
+
+
+def trace_id_from_headers(headers: Iterable[tuple[str, bytes | str]] | None) -> str | None:
+    """Достаёт trace_id из заголовков Kafka."""
+    for name, value in headers or ():
+        if name == "trace_id":
+            return value.decode() if isinstance(value, bytes) else value
+    return None
+
+
 async def handle_message(
+    processor: ModerationProcessor,
+    publisher: EventPublisher,
+    raw: bytes,
+    *,
+    key: bytes | None,
+    topic: str,
+    partition: int,
+    offset: int,
+    headers: Iterable[tuple[str, bytes | str]] | None = None,
+    trace_id: str | None = None,
+) -> None:
+    """Обрабатывает сообщение в контексте trace_id из заголовков Kafka."""
+    resolved = trace_id or trace_id_from_headers(headers)
+    token = set_trace_id(resolved)
+    try:
+        await _handle_message(
+            processor,
+            publisher,
+            raw,
+            key=key,
+            topic=topic,
+            partition=partition,
+            offset=offset,
+        )
+    finally:
+        reset_trace_id(token)
+
+
+async def _handle_message(
     processor: ModerationProcessor,
     publisher: EventPublisher,
     raw: bytes,
@@ -126,7 +193,9 @@ async def handle_message(
     """Обрабатывает одно сообщение, при неудаче уводит его в DLQ.
 
     Порядок шагов: разбор JSON, повторы только для временных ошибок, отправка
-    в DLQ и перевод задачи в failed, если обработка не удалась.
+    в DLQ и перевод задачи в failed, если обработка не удалась. Исход пишется в
+    moderation_messages_total, успешное сохранение дополнительно измеряет
+    moderation_task_e2e_seconds.
     """
     coordinates = f"{topic}:{partition}:{offset}"
     try:
@@ -142,6 +211,7 @@ async def handle_message(
             partition=partition,
             offset=offset,
         )
+        MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
         return
 
     attempts = 0
@@ -152,7 +222,7 @@ async def handle_message(
         return await processor.process(event)
 
     try:
-        await handle_with_retry(operation)
+        saved = await handle_with_retry(operation)
     except (PermanentModerationError, TemporaryModerationError) as exc:
         await send_to_dlq(
             publisher,
@@ -167,16 +237,25 @@ async def handle_message(
         task_id = event.get("task_id") if isinstance(event, dict) else None
         if task_id is not None:
             await processor.mark_failed(int(task_id), str(exc))
+        MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
     else:
+        if saved:
+            MODERATION_MESSAGES_TOTAL.labels(status="completed").inc()
+            task_id = event.get("task_id") if isinstance(event, dict) else None
+            if task_id is not None:
+                await observe_e2e_seconds(processor, int(task_id))
+        else:
+            MODERATION_MESSAGES_TOTAL.labels(status="duplicate").inc()
         logger.info("Сообщение {} обработано за {} попыток", coordinates, attempts)
 
 
 async def run_forever() -> None:
     """Читает топик запросов и коммитит offset только после обработки."""
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", str(DEFAULT_METRICS_PORT))))
     pool = await create_pool()
     repository = PostgresModerationRepository(pool)
     processor = ModerationProcessor(
-        SimplePredictionService(PostgresItemRepository(pool)),
+        SimplePredictionService(PostgresItemRepository(pool), bulkhead=False),
         repository,
     )
     consumer = AIOKafkaConsumer(
@@ -201,6 +280,7 @@ async def run_forever() -> None:
                     topic=message.topic,
                     partition=message.partition,
                     offset=message.offset,
+                    headers=message.headers,
                 )
             except Exception:
                 # shortcut: неожиданная ошибка не коммитит offset, но и не

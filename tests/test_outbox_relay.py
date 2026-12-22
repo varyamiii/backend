@@ -6,8 +6,10 @@ import json
 
 import asyncpg
 import pytest
+from prometheus_client import REGISTRY
 
 from app.repositories.moderation import PostgresModerationRepository
+from jobs import outbox_relay as relay
 from tests.conftest import ItemFactory, UserFactory
 
 
@@ -89,3 +91,28 @@ async def test_relay_kafka_failure_keeps_event_unpublished(
 
 # Тесты работают с PostgreSQL и Redis.
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.integration
+async def test_relay_updates_outbox_metrics(
+    pool: asyncpg.Pool,
+    user_factory: UserFactory,
+    item_factory: ItemFactory,
+) -> None:
+    """После сбоя публикации метрики показывают неотправленную строку и её возраст."""
+    seller = await user_factory()
+    item = await item_factory(seller_id=seller.id)
+    repository = PostgresModerationRepository(pool)
+    await repository.create_task(item.id)
+
+    class BrokenPublisher:
+        async def send_and_wait(self, topic: str, key: bytes, value: bytes) -> None:
+            raise ConnectionError("kafka is down")
+
+    with pytest.raises(ConnectionError):
+        await relay.relay_once(pool, BrokenPublisher())
+
+    unpublished = REGISTRY.get_sample_value("outbox_unpublished")
+    age = REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds")
+    assert unpublished == 1.0
+    assert age is not None and age >= 0.0

@@ -22,8 +22,14 @@ class KafkaPublisher:
     def __init__(self, producer: AIOKafkaProducer) -> None:
         self._producer = producer
 
-    async def send_and_wait(self, topic: str, key: bytes, value: bytes) -> None:
-        await self._producer.send_and_wait(topic, value=value, key=key)
+    async def send_and_wait(
+        self,
+        topic: str,
+        key: bytes,
+        value: bytes,
+        headers: list[tuple[str, bytes]] | None = None,
+    ) -> None:
+        await self._producer.send_and_wait(topic, value=value, key=key, headers=headers)
 
     async def start(self) -> None:
         await self._producer.start()

@@ -1,0 +1,32 @@
+groups:
+  - name: moderation_slo
+    rules:
+      # Бюджет ошибок доступности /simple_predict: SLO 99.5% за 30 суток,
+      # допустимая доля 5xx равна 0.005. Burn rate сравнивает текущую долю
+      # ошибок с этой долей: 14.4 означает сжигание бюджета за 30/14.4 суток
+      # при сохранении темпа. Алерт требует превышения на часовом и пятиминутном
+      # окнах одновременно, чтобы длинные и короткие всплески отсекались.
+      - alert: SimplePredictErrorBudgetBurn
+        expr: |
+          (
+            (
+              sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[1h]))
+              /
+              sum(rate(http_requests_total{path="/simple_predict"}[1h]))
+            ) / 0.005 > 14.4
+          )
+          and
+          (
+            (
+              sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[5m]))
+              /
+              sum(rate(http_requests_total{path="/simple_predict"}[5m]))
+            ) / 0.005 > 14.4
+          )
+        for: 1m
+        labels:
+          severity: warning
+          slo: simple_predict_availability
+        annotations:
+          summary: "Бюджет ошибок доступности /simple_predict сгорает быстрее 14.4x"
+          description: "Доля 5xx на /simple_predict превышает 7.2 процента и на 1h, и на 5m окнах. SLO 99.5 процента, допустимая доля ошибок 0.5 процента."

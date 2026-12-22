@@ -40,3 +40,32 @@ class DataAccessError(DomainError):
 
     status_code = 500
     detail = "Источник данных недоступен"
+
+
+class ServiceUnavailableError(DataAccessError):
+    """Пул соединений не выдал соединение вовремя."""
+
+    status_code = 503
+    detail = "Сервис временно недоступен"
+
+
+class ModelError(DomainError):
+    """Модель не смогла вернуть результат."""
+
+    status_code = 503
+    detail = "Модель недоступна"
+
+
+class ModelTimeoutError(ModelError):
+    """Модель не уложилась в отведённый таймаут."""
+
+    status_code = 503
+    detail = "Модель не ответила вовремя, результат можно получить через /async_predict"
+
+
+class ModelOverloadedError(ModelError):
+    """Очередь к модели не дала слот за отведённое время."""
+
+    status_code = 503
+    detail = "Очередь к модели переполнена"
+    retry_after = "1"

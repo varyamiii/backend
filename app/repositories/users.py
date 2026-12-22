@@ -7,7 +7,8 @@ from typing import Protocol
 
 import asyncpg
 
-from app.exceptions import DataAccessError
+from app.db import acquired_connection
+from app.exceptions import DataAccessError, ServiceUnavailableError
 
 USER_COLUMNS = "id, first_name, last_name, is_verified, violations_qty"
 
@@ -53,27 +54,33 @@ class PostgresUserRepository:
 
     async def create(self, user: NewUser) -> User:
         try:
-            row = await self._pool.fetchrow(
-                f"""
-                INSERT INTO users (first_name, last_name, is_verified, violations_qty)
-                VALUES ($1, $2, $3, $4)
-                RETURNING {USER_COLUMNS}
-                """,
-                user.first_name,
-                user.last_name,
-                user.is_verified,
-                user.violations_qty,
-            )
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    f"""
+                    INSERT INTO users (first_name, last_name, is_verified, violations_qty)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING {USER_COLUMNS}
+                    """,
+                    user.first_name,
+                    user.last_name,
+                    user.is_verified,
+                    user.violations_qty,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         return _to_user(row)
 
     async def get(self, user_id: int) -> User | None:
         try:
-            row = await self._pool.fetchrow(
-                f"SELECT {USER_COLUMNS} FROM users WHERE id = $1",
-                user_id,
-            )
+            async with acquired_connection(self._pool) as connection:
+                row = await connection.fetchrow(
+                    f"SELECT {USER_COLUMNS} FROM users WHERE id = $1",
+                    user_id,
+                )
+        except TimeoutError as exc:
+            raise ServiceUnavailableError() from exc
         except asyncpg.PostgresError as exc:
             raise DataAccessError() from exc
         return None if row is None else _to_user(row)
